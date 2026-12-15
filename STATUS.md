@@ -7,9 +7,26 @@
 >
 > **不可混淆的五件事**（AGENTS.md §10）：代码已写 / 构建已过 / 自动化测试已过 / 实际运行测试已过 / 平台兼容性已验证。
 >
-> 最后更新：2026-11-20 —— **Phase 4b 进行中**（安装包/商店/扩展链路已打通；本轮修 14 项审查待办，见下方「已知功能缺口」与本轮变更记录）
+> 最后更新：2026-12-14 —— **按设计补完功能**（成就目录第 2 版、连续天数、Builder §22、扩展 Outbox/摘要、时区与日界线、MP3/Ogg）。
+> 本轮改动**只在 Linux 上验证**：Rust 全部测试、桌面 crate 类型检查与设置单测、两个前端的类型检查与构建、扩展单元测试。
+> **Windows 上的 `verify.mjs` 与 e2e 尚未重跑**，因此本轮新增项一律标 `Tested`（单元/集成）或 `Platform Unverified`，不标「真机」。
 
 ---
+
+## 2026-12-14 本轮验证（Linux 工作区，非 Windows）
+
+| 检查 | 结果 | 命令 |
+| --- | --- | --- |
+| Rust workspace 测试 | **562 通过 / 0 失败 / 3 忽略**（忽略的是沙箱不允许的命名管道与性能基准） | `cargo test --workspace` |
+| clippy（workspace） | 0 警告（`-D warnings`） | `cargo clippy --workspace --all-targets -- -D warnings` |
+| rustfmt | 已格式化 | `cargo fmt --all` |
+| 桌面 crate 类型检查 | 通过（Linux 目标；Windows 专属代码未编译） | `cargo check --tests`（在 `apps/desktop/src-tauri`） |
+| 桌面 crate 单测 | 52 / 53 通过；唯一失败是既有的 Windows 路径分隔符断言（`local_helper`），与本轮无关 | `cargo test --bins` |
+| 桌面前端 | `tsc --noEmit` 通过，`vite build` 通过，`check-i18n.mjs` 通过 | |
+| 扩展 | `tsc --noEmit` 通过，46 项单测通过，`wxt build` 通过 | `pnpm --filter @devchievements/extension test` |
+| **未做** | WASM 构建（工作区没有 wasm32 目标）、Windows 上的 `verify.mjs`、全部 e2e、MSIX | 需要在 Windows 上执行 |
+
+> 工具链说明：工作区 rustc 为 1.97，`Cargo.toml` 声明 1.100，所以用 `--ignore-rust-version` 运行；Windows 本机工具链不受影响。
 
 ## 唯一验证命令
 
@@ -116,14 +133,14 @@ T10 的验收要求是「随机抽 10 个 Tested 项，命令都能复现」。2
 
 | 阶段 | 状态 | 备注 |
 | --- | --- | --- |
-| Phase 0 项目基础与技术验证 | `Partially Implemented` | 归档；GitHub 仓库仍未创建 |
+| Phase 0 项目基础与技术验证 | `Partially Implemented` | 归档；仓库已在 GitHub 公开，CI 于 2026-11-20 首次跑绿 |
 | Phase 1 Core Engine 与数据层 | `Tested` | 完成 |
 | Phase 2a 本地 Git 到通知闭环 | `Tested` | Toast 通道已由自有弹窗取代（ADR-0015） |
 | Phase 2b Desktop Only 产品 | `Tested` | 仅 Windows 实测（ADR-0017） |
-| Phase 3a Browser Only | `Partially Implemented` | Outbox 队列与页面未做，详见 3a 表 |
+| Phase 3a Browser Only | `Implemented` | 按 ADR-0018/0025 的边界补完：扩展 Outbox、断线提示、设置与摘要图鉴；浏览器内运行未在真机验证 |
 | Phase 3b Full Experience | `Tested` | 扩展检测 + 桌面判定（ADR-0018） |
-| Phase 4a 自定义系统 | `Tested` | 主题管理与 Achievement Builder 本轮补齐 |
-| Phase 4b 产品化与发布准备 | `Partially Implemented` | 见 4b 表；平台签名与发布流水线仍受阻 |
+| Phase 4a 自定义系统 | `Tested` | Builder 已覆盖规范 §22 全部可定制项（ADR-0026）；MP3/Ogg 导入转码（ADR-0024） |
+| Phase 4b 产品化与发布准备 | `Partially Implemented` | 见 4b 表；Authenticode 签名受阻；本轮改动待 Windows 重跑 |
 
 **检查点 A / B / C 均已获用户明确批准**（B：「继续 phase3」；C：「进入 phase4」；4b：「继续做phase4b」）。
 当前**没有待批准的检查点**。
@@ -157,9 +174,9 @@ T10 的验收要求是「随机抽 10 个 Tested 项，命令都能复现」。2
 | 3a.1 | 扩展可独立安装并在真实浏览器运行 | `Tested` | `extension-load` e2e 7 项；CDP `Extensions.loadUnpacked` |
 | 3a.2 | Rust 核心在 MV3 worker 内实例化（CSP） | `Tested` | 同一脚本断言 WASM 实例化与探针调用 |
 | 3a.3 | GitHub 活动识别（Commit/Release） | `Tested` | 9 个单元测试（URL/日期/去重键）+ `extension-load` 端到端入库 |
-| 3a.4 | IndexedDB 持久化 + 独立 Outbox | `Partially Implemented` | IndexedDB 存储与去重已端到端验证；**Outbox 队列尚未实现** |
-| 3a.5 | 浏览器通知与音效 | `Not Started` | |
-| 3a.6 | 浏览器端设置/Dashboard/图鉴 | `Partially Implemented` | Dashboard 读 IndexedDB 并渲染（端到端 3 项）；**设置与图鉴未做** |
+| 3a.4 | IndexedDB 持久化 + 独立 Outbox | `Tested`（逻辑）/ `Platform Unverified`（浏览器内） | IndexedDB v3 新增 `outbox`；入队即投、1/2/4…分钟退避（≤1 h）、`chrome.alarms` 每 5 分钟与启动时重试、30 天放弃；`outbox.test.ts` 8 项。ADR-0025 |
+| 3a.5 | 浏览器通知与音效 | `Implemented` / `Platform Unverified` | ADR-0018 下成就通知只在桌面端；扩展只做连接状态：角标显示待发数，断线时一条系统通知，恢复后重置。浏览器端不播放音效（音效属于桌面端） |
+| 3a.6 | 浏览器端设置/Dashboard/图鉴 | `Implemented` / `Platform Unverified` | 弹窗四页：活动（IndexedDB）、状态（Outbox）、成就（桌面端写出的只读摘要，经 host 的 `devch:query`；离线显示缓存）、设置（检测开关、断线提示开关）。host 查询 1 项、摘要内容 1 项、设置 2 项、摘要解析 1 项测试 |
 | 3a.7 | 仓库身份映射（remote → canonical） | `Tested` | 钩子记录 remote；hook 与 browser 归并为同一仓库；无 remote 保持 local |
 | 3a.9 | 用户身份映射（GitHub Login → Email） | `Tested` | 设置界面可编辑；`login-mapping` e2e 7 项（未映射拒绝 → 映射后计数） |
 | 3a.8 | Service Worker 回收后状态恢复 | `Tested` | `service-worker-restart` e2e：真实停掉 worker 后数据仍在 |
@@ -309,7 +326,7 @@ T10 的验收要求是「随机抽 10 个 Tested 项，命令都能复现」。2
 | Hook 耗时（gix，p95） | 66.16 ms | < 50 ms | ❌ 超预算 |
 | Hook 耗时（单次 git，p95） | 38.73 ms | < 50 ms | 🟡 吃掉 77% 预算 |
 | Hook 耗时（朴素外派，p95） | 428.26 ms | < 200 ms 硬超时 | ❌ 违反 |
-| 自动化测试 | **42 个通过 / 0 失败** | — | ✅ |
+| 自动化测试 | **562 个通过 / 0 失败**（2026-12-14，Linux） | — | ✅（Phase 0 时为 42） |
 | `cargo clippy -D warnings` | 0 警告 | 0 | ✅ |
 | WASM 产物 | 27,569 bytes | < 2 MB | ✅ |
 | WASM 实例化 | 0.606 ms | — | ✅ |
@@ -343,11 +360,12 @@ T10 的验收要求是「随机抽 10 个 Tested 项，命令都能复现」。2
 | 阻塞 | 影响 | 需要什么 |
 | --- | --- | --- |
 | 无 Authenticode 证书 | 安装包无代码签名，SmartScreen 会警告（更新签名 `.sig` 是另一回事，不能替代） | 购买/提供证书 |
-| 无 GitHub 仓库 | CI 与多 Git 版本矩阵**从未在 GitHub Actions 上运行**；本地已用三个 PortableGit 版本实测 | 用户创建仓库并授权 |
+| 本轮改动未在 Windows 上验证 | 桌面端 Windows 专属路径（弹窗、音效播放、摘要写出、转码后的导入）、全部 e2e、WASM 构建 | 在 Windows 上跑 `node scripts/verify.mjs` 与 `scripts/e2e/` |
 | 沙箱禁止 `sh.exe` | shell 钩子链式执行、`git submodule add` | 中立环境复测 |
 | `cli` 命令模式无法写 HKCU | 开机自启动、native host 注册表项的真机行为 | 真机/提权环境验证 |
 
-> 已解决（历史）：MSVC 工具链（ADR-0014）、浏览器启动（`extension-load` / `native-host` e2e 已真实跑通）。
+> 已解决（历史）：MSVC 工具链（ADR-0014）、浏览器启动（`extension-load` / `native-host` e2e 已真实跑通）、
+> GitHub 仓库（已公开；CI run 44568079398 五个 job 全部 success）。
 
 ---
 
@@ -360,16 +378,15 @@ T10 的验收要求是「随机抽 10 个 Tested 项，命令都能复现」。2
    导入时静默），所以两者不会出现语义分叉。GUI 在每次 drain 前重读规则，
    删除的规则下一次提交就失效。回归由 `scripts/e2e/user-achievements.mjs` 守住：
    真实 git 提交 → hook → helper → drain → 解锁。
-   **仍缺的**：Builder 的表单界面（目前只能写 JSON），所以状态仍是 `Partially Implemented`。
+   **Builder 表单已于 2026-11-19 完成，2026-12-14 补齐 §22 全部字段（ADR-0026）。**
 1b. **渲染进程的异常现在会进日志。** 之前 UI 崩了只会得到空白窗口：webview 的控制台
    用户打不开，Rust 侧只知道「没有任何视图报告就绪」。已加 `ui_error` 命令与全局
    `error` / `unhandledrejection` 处理，异常会以 `UI ERROR ...` 出现在 companion.log。
    **这是被一次真实事故逼出来的**：向导里把 `useState` 写在依赖它的 `useEffect` 之后，
    压缩后变成 TDZ（`Cannot access 'y' before initialization`），窗口全白。
-2. **成就名与等级名尚未本地化。** 界面已中英双语（4b.6），但内置成就目录
-   （`First Commit`、`Common Day`…）和隐私模式通用文案来自 Rust 侧，仍是英文。
-   **等成就列表定稿后再做**：现在就翻会在目录变动时白改一轮（用户 2026-11-17 决定）。
-   补齐方式是让 Rust 也读语言设置、在生成文案时选语言。
+2. ~~**成就名与等级名尚未本地化。**~~ **已做（2026-12-14）。** 目录定稿后由界面按 ID 翻译
+   （`apps/desktop/src/achievement-text.ts`），图鉴、Builder、弹窗（含合并的子项与稀有度行）都跟随界面语言；
+   `crates/achievements` 有测试保证每个内置 ID 都有中文条目。隐私模式的通用文案仍为英文（Rust 生成，刻意不替换）。
 3. **一个坏字段会重置整份设置。** `settings.json` 解析失败时整体回退到默认值，
    所以手改文件时把 `popup` 写成 `{"displaySeconds":1}`（缺必填字段）会连 `emails` 一起丢，
    应用随后退化成「从 git config 猜身份」。同一现象在做性能夹具时踩到。
@@ -395,38 +412,43 @@ T10 的验收要求是「随机抽 10 个 Tested 项，命令都能复现」。2
 | --- | --- | --- |
 | ~~每日等级与累计成就按单仓库统计（T1）~~ | **已修** | 新增 `daily_global_projection` 表（schema 4）；`load_snapshot` 改读 `global_commit_total()` 与 `daily_global_projection()`；仓库级计数照旧维护。迁移是**加表 + 从既有投影回填**（不重放事件、不撤销解锁），迁移前自动备份。复现：`node scripts/e2e/cross-repository.mjs` → 9 项 PASS（3/2/1 次提交 = 一天 6 次 = Rare）。见 [ADR-0021](docs/decisions/0021-cross-repository-statistics.md) |
 | 可重复成就**不补历史**：旧数据库升级后触发表从空开始 | **有意为之** | 迁移是加表，不重放事件、不伪造历史；只有升级后的新有效提交开始计数。复现：`upgrading_v4_to_v5_keeps_the_permanent_unlocks_and_adds_the_trigger_table` → 新表 0 行、永久解锁保留 |
-| 每日等级的自定义阈值只有 crate 层能力，设置文件与事件处理未接线 | **未做** | `DailyRankThresholds::custom()` 有 6 个单元测试，但 `Settings` 没有阈值字段，`Engine::evaluate_commit` 仍固定用 `official()`；任务要求「保留现有功能」，因此未擅自改核心统计口径 |
-| 9 个内置成就中 5 个不可达：`first_release` / `first_pr_merged` / `streak_7` / `streak_30` / `streak_365`（T2） | **未修** | `first_release`/`first_pr_merged` 的可达性依赖浏览器计数（ADR-0019 已让它们可解锁，见 3b.8）；`streak_*` 仍不可达，因为 `StateSnapshot` 没有连续天数，`engine.rs:225` 硬编码 `longest_streak_days: 0`。**新增成就名单需用户确认** |
-| 规范 §22 line 12 的**时间范围 / 仓库 / 稀有度 / 隐藏 / 可重复**五项不在 `RuleExpr` 模型里（T7 相关） | **未做** | `crates/achievements/src/builder.rs` 的 `RuleExpr` 只有 `Condition` / `All` / `Any`，`UserMetric` 四个；`UserAchievement` 没有稀有度与可见性字段。扩模型会改数据库与统计口径，需 ADR 与用户确认 |
-| 规范 V2.5 仍写多平台 / Browser Only 三态 / Offer-Claim（T5） | **未做** | 与 ADR-0017（仅 Windows）、ADR-0018（扩展只检测）冲突。规范改动需用户确认 |
+| ~~每日等级的自定义阈值未接线~~ | **已做（2026-12-14）** | 设置页四个阈值（严格递增，否则拒存）→ `ConfigurationProvider::daily_rank_thresholds()` → Engine；内置成就不读它。`custom_thresholds_move_the_daily_rank_but_not_legendary_day`、`the_users_rank_table_decides_the_daily_rank`。ADR-0027 |
+| ~~连续天数成就不可达（T2）~~ | **已修（2026-12-14）** | 连续段投影 + 最长值存 `schema_meta`；`seven_consecutive_days_unlock_one_week_in_real_time`、`a_day_that_arrives_late_joins_the_runs_on_both_sides`。新成就名单由用户授权按 GitHub/Steam 风格设计，共 17 个。ADR-0023 |
+| ~~§22 的时间范围 / 仓库 / 稀有度 / 隐藏 / 可重复不在模型里~~ | **已做（2026-12-14）** | 另加专属音效/图片、6 个新指标、编辑与版本号、保存时选择是否计入历史。ADR-0026 |
+| ~~规范 V2.5 仍写多平台 / Browser Only 三态 / Offer-Claim（T5）~~ | **已做（2026-12-14）** | `docs/spec/V2.6-amendments.md`（用户确认维持 ADR-0017 / ADR-0018） |
+| 单仓库日行写入了用户当天总数（**本轮发现**） | **已修（2026-12-14）** | 活动页曾把 3+2+1 显示成 14，`MAX(daily_rank)` 按字母序比较；改为逐条 +1、活动页读全局日表，schema 6 迁移从事件日志重算。`a_repository_day_row_counts_only_that_repository`。ADR-0023 |
+| 浏览器事件用 UTC 定 `local_date`、桌面端硬编码 `Asia/Taipei`、历史导入用「设置或 UTC」（**本轮发现**） | **已修（2026-12-14）** | 统一为「设置的时区，否则系统时区」+ 用户日界线。ADR-0027 |
+| 修改时区或日界线后重算历史（§12「必须询问」） | **未做** | 当前设置页明确说明只影响之后的提交；没有重算入口。实现需要在不改动冻结 `local_date` 的前提下生成新投影，未擅自设计 |
 | ~~发布构建会用仓库里的开发密钥签名~~ | **已修（T8）** | `DEVCH_RELEASE=1` 时缺 key 或口令直接退出码 7；`node scripts/e2e/release-signing.mjs` 15 项 PASS |
 | 浏览器真实链路未在真实浏览器完成端到端（T9） | **部分** | `extension-load` / `native-host` / `browser-to-popup` e2e 已用 CDP 加载未打包扩展并跑通；缺的是**真实 GitHub 提交/合并 PR/发布 Release** 三类事件的现场记录。需要用户配合 |
 | Authenticode 代码签名（4b.4） | **受阻** | 无证书；更新签名 `.sig` 不能替代 |
 | 发布流水线与多 Git 版本 CI 从未在 GitHub Actions 上运行 | **受阻** | 无仓库。本地已用 PortableGit 2.30.2 / 2.40.1 / 2.54.0 三版本实测（见 ADR-0003） |
-| 成就名与等级名未本地化 | **未做** | Rust 侧生成英文文案；等成就目录定稿 |
+| ~~成就名与等级名未本地化~~ | **已做（2026-12-14）** | 见「已知问题」第 2 条 |
 | ~~`settings.json` 单个坏字段会重置整份设置（丢 `emails`）~~ | **已修（T8）** | 改为逐字段容错 + `.corrupt-<ms>.bak` 备份 + 设置页横幅；8 个单测（`settings::tests::one_bad_field_does_not_lose_the_rest` 等）。复现：`cmd /c "scripts\dev\build-desktop.bat test --bins"` → 51 passed |
-| 汇总通知无独立窗口形态，阈值不可调 | **未做** | 见 2a.20；ADR-0020「代价」一节 |
-| 播放闸门的时长只认 WAV 头 | **部分** | 导入的 mp3/ogg 交给 `PlaySoundW` 仍能响，但 `audio::wav_format` 只认 RIFF/WAVE；取不到时长时**不设闸门**（等于回到「可能被下一声截断」）。复现：`cmd /c "scripts\dev\build-desktop.bat test --bins"` → `audio::playback_tests::an_unreadable_header_never_blocks_playback`（断言的是「不挂住」，不是「也有闸门」） |
+| ~~汇总通知无独立窗口形态，阈值不可调~~ | **已做（2026-12-14）** | 两个边界可调（`FreshnessBands::clamped`），可选小窗口显示（不播声音）。ADR-0027；窗口本身 `Platform Unverified` |
+| ~~播放闸门的时长只认 WAV 头~~ | **已修（2026-12-14），且发现更大的问题** | 原表述「mp3/ogg 交给 PlaySoundW 仍能响」不成立：播放只解析 `<id>.wav`，导入的 MP3/Ogg 从未被列出也从未播放。现在导入时转成 WAV（ADR-0024）；时长读取另支持 MP3 逐帧与 Ogg granule。真实文件夹具测试；Windows 播放 `Platform Unverified` |
 
 ---
 
 ## 下一步
 
-**需要用户决定的两件事**（都不阻塞其他工作）：
+**需要在 Windows 上做的（本轮无法在 Linux 上完成）**：
 
-1. **T2**：新成就名单是否采用建议的 Legendary Day（单日 20 次）、Release Veteran（累计 10 Release）、Team Player（累计 10 PR 合并）、First Issue、First Repository，再加一个隐藏成就？连续天数成就已具备前提（T1 的全局每日投影已就绪）。
-2. **T12**：WebView2 安装器（当前仍在版本控制里）如何处理 —— 构建时下载并校验 SHA256，还是 Git LFS？
+1. 跑 `node scripts/verify.mjs`（含 WASM 构建与桌面 MSVC 构建）。
+2. 跑 e2e，重点：`full-loop`、`builder-form`、`user-achievements`、`cross-repository`、`ui-pages`、`sound-preview`、`extension-load`、`native-host`、`browser-to-popup`。
+3. 用一个 v5 数据库副本跑 `--diagnostics`，确认 schema 6 迁移、单仓库日行重算与「历史补算」的输出（`BACKFILL unlocked=...`）。
+4. 导入一个 MP3 音效，确认出现在可选音效里并能试听。
+5. 重新打 MSIX（商店提交材料里的包早于本轮）。
 
-T1 已于 2026-11-19 获用户批准并完成（迁移方式即「迁移前自动备份 + 从既有投影回填」，不重放事件、不撤销解锁）。
+**仍需用户决定的**：T12（WebView2 安装器在版本控制里：构建时下载并校验 SHA256，还是 Git LFS）。
 
-**不需要确认就能继续的**：T5（规范 V2.6 文本）、T9（需要你在沙箱外配合）、T10/T11（文档）、T13 的 CI 矩阵配置、T14 的测试审计。
-
----
+**商店**：Partner Center 注册、上传、干净 Win10 三项验证——只有你能做（见 `docs/store/submission-package-2026-11-20.md`）。
 
 ## 变更日志
 
 | 日期 | 变更 |
 | --- | --- |
+| 2026-12-14（按设计补完功能） | 用户要求「按设计功能做完」，并确认：新成就参考 GitHub / Steam 风格自行设计、维持 ADR-0018、直接推到 main。**成就**：目录第 2 版（+17，共 26 个永久成就），连续天数投影使 `streak_*` 可解锁，`IssueOpened` 计数，升级时静默补算历史（ADR-0023）。**缺陷**：单仓库日行写入用户当天总数（活动页 3+2+1 显示 14）、浏览器事件按 UTC 定日期、两个入口硬编码 `Asia/Taipei`、自定义成就上限常量未执行、用户规则在提交事件上看不到 PR 数——均已修。**Builder**：§22 全部字段 + 6 个新指标 + 编辑/版本 + 保存时选择计入历史；可重复规则按由假变真触发（ADR-0026）。**设置**：时区默认系统、日界线、每日等级阈值、新鲜度边界与汇总窗口（ADR-0027）。**音效**：MP3/Ogg 导入转 WAV（ADR-0024）。**扩展**：Outbox 重试、角标与断线通知、四页弹窗与桌面摘要（ADR-0025）。**本地化**：成就名、等级名、稀有度、解锁来源随界面语言。**规范**：`docs/spec/V2.6-amendments.md`。**验证**：Linux 上 562 项 Rust 测试、clippy、桌面 crate 检查与设置单测、前端与扩展构建/测试全部通过；**Windows 未重跑** |
 | 2026-11-20 00:55（商店提交材料 + CI 首跑修复） | 提交商店前把外部依赖全部打通。**CI 首跑**：三个 Git 矩阵 job 全部失败，日志显示 `Invoke-WebRequest` 存下的"自解压包"只有几 KB、内容是 GitHub 的 import-map JSON——资产名 `PortableGit-<ver>-64bit.7z.exe` 404 后 GitHub 返回了 HTML 页。对照 release API 核实真名是 `64-bit`，修正并加 10 MB 大小守卫后重跑 **run 44568079398 五个 job 全部 success**（这也是仓库 CI 第一次真正运行）。**隐私政策 URL**：`https://applepinea.github.io/Devchievements/` 此前渲染的是旧 README——Pages 源是 "deploy from branch / root"，pages.yml 的产物根本没被用。把 Pages 源切到 GitHub Actions（API `build_type: workflow`），手动触发 pages.yml；第一次 deploy-pages 因瞬时 API 故障失败，rerun 又因同 run 出现两个同名 artifact 失败，**新开一次 run（44570193529）成功**，页面实测 200 且含 "Privacy Policy" 与联系邮箱。**提交材料汇总**写进 [docs/store/submission-package-2026-11-20.md](docs/store/submission-package-2026-11-20.md)：MSIX（00:31 版，9,162,830 B）+ 隐私 URL + 文案 + 认证备注 + 4 张截图全部就绪；只剩 Partner Center 注册、上传、干净 Win10 三项验证需要用户。**未验证**：干净 Win10 虚拟机三项（真机）；商店审核本身 |
 | 2026-11-20 00:31（重新打包 MSIX，商店提交准备） | 工作区干净（HEAD = 8108bce），源码与 23:42 那版包一致，本轮为商店提交把全流程再走一遍并留证据：重新构建 MSVC release（2m 36s，19,823,104 B，13 条 dead_code 警告是既有债务，不是本轮引入）→ `scripts/msix/build-msix.mjs` 11 项全过（含引导器/5 个图标/makeappx/signtool/注册）→ `signtool verify /pa` 成功（时间戳仍为 None，无证书）→ 本地 release 与 WindowsApps 安装副本 **SHA256 一致**（`F60BDE0E…09B865`，19,823,104 B）→ 用**已安装**副本跑 `--preview-sound common`（778 ms 音效）耗时 1188 ms ≥ 838 ms 下限，说明播放闸门在包内生效 → 新包 9,162,830 B 已覆盖 `C:\Documents\Devchievements\Devchievements.msix`。**未验证**：干净 Win10 虚拟机三项（真机才能做）；商店审核口径 |
 | 2026-11-20 01:35（MSIX 重打包） | 用本轮 release 重新生成 MSIX：`node scripts/msix/build-msix.mjs` 10 项全过，`signtool verify /pa` 成功（0 warning、0 error，测试自签名、无时间戳）。交付副本 `C:\Documents\Devchievements\Devchievements-0.1.0-repeatable.msix`，**9,203,585 B，SHA256 `5B298DBE…567CFE`**；装进 WindowsApps 的 `devchievements-desktop.exe`（19,940,864 B，`0E6F9D78…0373A3`）与本地 release **逐字节一致**。用**数据目录副本**跑已安装的 `--diagnostics`：退出码 0，schema **5**，写出 `backups/pre-migration-v4-to-v5-1795109771276.db`（118,784 B）。旧 `Devchievements.msix` 未覆盖。**未验证**：真机原库尚未实际启动迁移（只在副本上验证）；无 Authenticode 时间戳；Store 审核未做 |
@@ -479,8 +501,9 @@ T1 已于 2026-11-19 获用户批准并完成（迁移方式即「迁移前自�
 | 4a.5 | Asset Manager | `Tested` | 导入/删除 + **接入弹窗渲染**；`asset-import` 9 项、`popup` 10 项 |
 | 4a.6 | Popup Editor | `Tested` | 宽/缩放/角落/边距/时长/圆角/图标尺寸/透明度/动画/模糊 + 实时预览；`popup` 11 项 |
 | 4a.7 | Event Filters 界面 | `Tested` | 设置页可编辑；9 项 e2e 含「不影响官方统计」 |
-| 4a.8 | Achievement Builder | `Tested` | 定义校验与存储 12+12 项；用户规则接入评估（同一事务、官方统计、复用内置记录路径）；**Builder 页面已做**：表单（4 个真实 metric / AND-OR / JSON 双向）+ 本地超限提示 + 列表/删除，`builder-form` e2e 17 项（含「真实提交触发解锁」「超限被拒」「删除不撤销已解锁」）。**未做**：时间范围 / 仓库 / 稀有度 / 隐藏 / 可重复 —— `RuleExpr` 模型里没有这些字段，属规范 §22 line 12 与实现的差距，未擅自扩 crate |
+| 4a.8 | Achievement Builder | `Tested` | 定义校验与存储；用户规则在同一事务内判定。2026-12-14 补齐 §22：时间范围、仓库、稀有度、隐藏、可重复（由假变真）、专属音效/图片、10 个指标、编辑与版本号、保存时计入历史（静默补算）；上限 200 条。achievements 9 项 + storage 5 项 + companion 1 项新测试。ADR-0026。**页面新字段的真机操作未验证**；`builder-form` e2e 未重跑 |
 | 4a.9 | 配置完整导入导出 | `Tested` | 11 个单元测试 + 18 项 e2e，含「失败不改变现状」 |
+| 4a.11 | 导入 MP3 / Ogg 音效 | `Tested`（转码）/ `Platform Unverified`（播放） | 导入时转 WAV（≤30 s），真实 MP3/Ogg 夹具。ADR-0024 |
 | 4a.10 | 可重复成就（Commit Complete） | `Tested` | 独立目录 + 独立表 `repeatable_achievement_events`（schema 5，`UNIQUE(achievement_id, triggering_event_id)`）；每个有效 Commit 一条记录，同一事件重复/并发处理只落一条；通知 ID 为 `ach:commit_complete:<event>`，普通提交仍只响不弹；图鉴分「永久 / 可重复 / 每日」三块并显示累计次数与逐条历史。9 个永久成就的 ID/条件/稀有度未改。见 [ADR-0022](docs/decisions/0022-repeatable-achievements.md) |
 
 ---
@@ -494,12 +517,12 @@ T1 已于 2026-11-19 获用户批准并完成（迁移方式即「迁移前自�
 | --- | --- | --- | --- |
 | 4b.1 | Windows 安装包（NSIS） | `Tested` | 构建出安装包并签名；`scripts/e2e/installer.mjs` 真机装/跑/卸，含「卸载不删数据」 |
 | 4b.2 | 更新机制（Tauri Updater，§40.3） | `Partially Implemented` | 插件+公钥+签名产物就位；数据库快照/回滚 6 个测试；**无发布 feed、设置页未接按钮、真实下载安装未验证** |
-| 4b.3 | 发布流水线（§40.2） | `Platform Unverified` | `.github/workflows/release.yml` + 工作流 linter；本机无法执行 GitHub Actions，从未真正跑过 |
+| 4b.3 | 发布流水线（§40.2） | `Platform Unverified` | `.github/workflows/release.yml` + 工作流 linter；CI 工作流已在 GitHub Actions 跑绿（2026-11-20），**发布流水线本身尚未触发过** |
 | 4b.4 | 平台签名（§40.4） | `Blocked` | 无 Authenticode 证书 → 安装包没有代码签名，SmartScreen 会警告；**更新签名（`.sig`）已做，两者不可互相替代** |
 | 4b.18 | 浏览器扩展 ↔ 桌面连接（§18） | `Tested`（真机链路见备注） | Native Messaging 三层就位；扩展已用 Edge 未打包加载（id `gfgbmedanlpminnlbbdefojbgphoekbj`），真实 PR 页面报告经 host → Spool → 消费入库（`DRAIN ingested=1 refused=0`，DB 中 `PullRequestOpened` 一行）；**PR 曾被算成提交**已修；浏览器活动现按 §13.2 计数并解锁成就（3b.8）。**未验证**：合并 PR 的真实浏览器事件（需要一次真实 merge）与 VM 上重跑 |
 | 4b.17 | 界面数据正确性（§44.2） | `Tested` | 5 个线格式测试钉住 IPC 键名；页面自检把 `undefined`/`Invalid Date` 写进日志；`ui-pages` e2e 逐页打开真实窗口并断言「请求的页 = 渲染的页」且无占位文本（12 项） |
 | 4b.16 | 微软商店（MSIX） | `Tested`（本机） | `scripts/msix/` 打真实 MSIX 并装机：安装/AOT 图标/startupTask/数据包外；**helper 复制到 `%LOCALAPPDATA%\bin` 后 hook 可执行并投递记录**（10 项探测全过）。当前用 bootstrapper 按需装 WebView2，认证备注见 `docs/development/store-certification-notes.md`；商店审核口径与无运行库真机流程**未验证**。见 §13–§14 |
-| 4b.5 | 数据迁移（§26.4） | `In Progress` | 更新前后快照/还原路径已测；数据库迁移兼容旧版本尚未做 |
+| 4b.5 | 数据迁移（§26.4） | `Tested` | v1→v6 逐级就地升级，升级前自动备份；v3、v4 手工构造库的升级测试；v6 的单仓库日行重算不删除无事件支撑的行；内置目录变大时静默补算（`upgrading_judges_the_new_catalogue_silently_against_history`）。真实用户库的 v5→v6 未在 Windows 上实测 |
 | 4b.6 | 多语言（§40.1） | `Tested` | 英文原文当 key + 简体中文字典（178/178）；`system` 跟随 webview locale；`UI LANGUAGE lang=… sample=…` 由 e2e 断言查表真的发生；`check-i18n.mjs` 守漏译 |
 | 4b.7 | 性能优化（§40.1 / §44.1） | `Partially Implemented` | hook p95 10.81 ms、commit→通知 p95 274/328 ms、空闲 CPU 0.12% 整机；**首屏已实测并优化**：cold `shell_ready` p50 848→371 ms、warm 493→48 ms（各 12 次，分布不重叠，见 `docs/development/first-screen-performance.md`）。**未测**：首次 onboarding 路径、开窗口时的空闲 CPU、§44.3 并发/损坏场景 |
 | 4b.8 | 错误恢复（§40.1） | `Partially Implemented` | 崩溃恢复、更新失败回滚已测；其余错误路径未逐一评估 |

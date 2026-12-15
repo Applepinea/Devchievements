@@ -1,7 +1,9 @@
-# 规范索引（Devchievements V2.5）
+# 规范索引（Devchievements V2.6 = V2.5 + 修订）
 
-本目录是产品规范的拆分件。**正文与原文逐字一致**，仅按章切分以便引用与评审。
+本目录是产品规范的拆分件。**正文与 V2.5 原文逐字一致**，仅按章切分以便引用与评审。
 规范原文权威版本由用户持有（`Devchievements V2.5.md`）。
+
+**V2.6 的变化集中写在 [V2.6-amendments.md](V2.6-amendments.md)**，与下列章节冲突时以修订文件为准。
 
 > ⚠️ 本目录是**只读参考**。任何对规范内容（统计口径、事件语义、通知规则、隐私策略）的改动
 > 都必须先经用户确认（见 [46-user-confirmation-boundary.md](46-user-confirmation-boundary.md)）。
