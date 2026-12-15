@@ -134,7 +134,6 @@ pub async fn load_snapshot(
     // The per-repository counters are still maintained and still read -- by the
     // Repositories page and by `statistics()` -- so nothing is lost by reading the
     // global figures here.
-    let _ = repository_id;
     let repository_commit_count = projections::global_commit_total(pool).await?;
 
     let daily = projections::daily_global_projection(pool, local_date).await?;
@@ -145,14 +144,26 @@ pub async fn load_snapshot(
 
     let unlocked = projections::unlocked_achievement_ids(pool).await?;
 
+    // ReadSet::COMMIT declares the streak and the repository breadth (T2).
+    let longest_streak_days = crate::streaks::longest_streak(pool).await?;
+    let streak_through_event_day = crate::streaks::run_through(pool, local_date).await?;
+    let repositories_with_commits = crate::streaks::repositories_with_commits(pool).await?;
+    let event_repository_has_commits =
+        crate::streaks::repository_has_commits(pool, repository_id).await?;
+
     Ok(StateSnapshot {
         version: 0,
         repository_commit_count,
         daily_commit_count,
         daily_rank_today: daily_rank,
         unlocked_achievement_ids: unlocked,
+        longest_streak_days,
+        streak_through_event_day,
+        repositories_with_commits,
+        event_repository_has_commits,
         // Deliberately not loaded: a commit evaluation declares no browser counters
         // in its read-set, and filling them "just in case" is how a read-set drifts.
+        // The moment is not a projection; the caller derives it from the event.
         ..Default::default()
     })
 }
@@ -173,6 +184,7 @@ pub fn browser_activity_for(
         EventType::ReleasePublished => Some(BrowserActivity::ReleasePublished),
         EventType::RepositoryCreated => Some(BrowserActivity::RepositoryCreated),
         EventType::StarGiven => Some(BrowserActivity::StarGiven),
+        EventType::IssueOpened => Some(BrowserActivity::IssueOpened),
         _ => None,
     }
 }
@@ -185,6 +197,7 @@ pub async fn load_browser_snapshot(
     pool: &SqlitePool,
     repository_id: &str,
 ) -> StorageResult<StateSnapshot> {
+    // Browser totals are the user's, not one repository's (spec 2.3).
     let _ = repository_id;
     let snapshot = StateSnapshot {
         version: 0,
@@ -194,6 +207,10 @@ pub async fn load_browser_snapshot(
         daily_commit_count: 0,
         daily_rank_today: None,
         unlocked_achievement_ids: projections::unlocked_achievement_ids(pool).await?,
+        // ReadSet::BROWSER declares these so a user rule that pairs a streak or a
+        // repository count with a GitHub activity is judged on the true numbers.
+        longest_streak_days: crate::streaks::longest_streak(pool).await?,
+        repositories_with_commits: crate::streaks::repositories_with_commits(pool).await?,
         ..Default::default()
     };
 
@@ -461,25 +478,17 @@ async fn ingest_commit_inner(
     // would make the Engine judge this event against zero, persist that guess and
     // let the caller consume the Spool record: the commit would be lost, and the
     // only trace would be a statistic that silently stayed behind.
-    let (snapshot, statistics) = match activity {
-        Some(activity) => {
-            let snapshot =
-                load_browser_snapshot(pool, event.canonical_repository_id.as_str()).await?;
-            let statistics = activity.statistics_with(&snapshot);
-            (snapshot, statistics)
-        }
+    let snapshot = match activity {
+        Some(_) => load_browser_snapshot(pool, event.canonical_repository_id.as_str()).await?,
         None => {
-            let snapshot = load_snapshot(
+            let mut snapshot = load_snapshot(
                 pool,
                 event.canonical_repository_id.as_str(),
                 event.local_date.as_str(),
             )
             .await?;
-            let statistics = devchievements_core::achievements::StatisticsSnapshot {
-                commit_count: snapshot.repository_commit_count.saturating_add(1),
-                ..Default::default()
-            };
-            (snapshot, statistics)
+            snapshot.commit_moment = crate::streaks::commit_moment_of(event);
+            snapshot
         }
     };
 
@@ -490,19 +499,30 @@ async fn ingest_commit_inner(
         None => Engine.evaluate_commit(&snapshot, facts, event.event_id.as_str(), ctx),
     };
 
-    // Spec 22: the user's own rules are judged against the same official statistics
-    // the built-ins use, and inside the same transaction, so a rule can never unlock
-    // without the event that caused it being recorded.
-    let user_unlocks = if user_rules.is_empty() {
+    // Spec 22: the user's own rules are judged on the statistics their scope selects
+    // (time range, repositories), counted the same way the built-ins count, and inside
+    // the same transaction, so a rule can never fire without the event that caused it
+    // being recorded.
+    let contribution = match activity {
+        Some(activity) => crate::user_rules::Contribution::Browser(activity),
+        None if facts.counts_as_commit && !facts.is_empty => {
+            crate::user_rules::Contribution::Commit
+        }
+        None => crate::user_rules::Contribution::Nothing,
+    };
+    let verdicts = if user_rules.is_empty() {
         Vec::new()
     } else {
-        let already = crate::projections::unlocked_achievement_ids(pool).await?;
-        devchievements_core::achievements::definition::newly_satisfied(
+        crate::user_rules::judge_all(
+            pool,
             user_rules,
-            &statistics,
-            &already,
+            event,
+            contribution,
+            &snapshot.unlocked_achievement_ids,
         )
+        .await?
     };
+    let user_rule = |id: &str| user_rules.iter().find(|r| r.id == id);
 
     // ---- apply projection changes ----
     projections::apply_state_changes(&mut tx, event, &output.state_changes, now_ms).await?;
@@ -512,17 +532,39 @@ async fn ingest_commit_inner(
     // below -- unlock row, outbox row, silent-during-import rule -- is shared rather
     // than duplicated for a second achievement system.
     let mut intents = output.side_effect_intents.clone();
-    for achievement_id in user_unlocks {
+    for verdict in verdicts {
+        let notification_id = format!("ach:{}:{}", verdict.id, event.event_id.as_str());
+        let kind = match verdict.judgement {
+            devchievements_core::achievements::definition::Judgement::Unlock => {
+                devchievements_core::SideEffectKind::AchievementUnlocked {
+                    achievement_id: verdict.id,
+                    source: if policy.is_import() {
+                        devchievements_core::UnlockSourceTag::Import
+                    } else {
+                        devchievements_core::UnlockSourceTag::Realtime
+                    },
+                }
+            }
+            devchievements_core::achievements::definition::Judgement::Trigger => {
+                devchievements_core::SideEffectKind::RepeatableAchievementTriggered {
+                    achievement_id: verdict.id,
+                    triggering_event_id: event.event_id.as_str().to_string(),
+                }
+            }
+            devchievements_core::achievements::definition::Judgement::Exhausted => {
+                // Visible rather than silent: spec 22 disables an over-budget rule and
+                // says so; treating it as "not yet" would hide the problem.
+                eprintln!(
+                    "user achievement {} exceeded its step budget and was skipped",
+                    verdict.id
+                );
+                continue;
+            }
+            devchievements_core::achievements::definition::Judgement::Nothing => continue,
+        };
         intents.push(devchievements_core::SideEffectIntent {
-            notification_id: format!("ach:{achievement_id}:{}", event.event_id.as_str()),
-            kind: devchievements_core::SideEffectKind::AchievementUnlocked {
-                achievement_id,
-                source: if policy.is_import() {
-                    devchievements_core::UnlockSourceTag::Import
-                } else {
-                    devchievements_core::UnlockSourceTag::Realtime
-                },
-            },
+            notification_id,
+            kind,
         });
     }
     let mut queued = Vec::new();
@@ -545,12 +587,14 @@ async fn ingest_commit_inner(
                 // primary key and the commit-sha index stop a replay earlier, but this
                 // constraint is deliberately independent of them: it remains correct
                 // if a producer changes its event-id scheme or retries concurrently.
-                let rule_version =
-                    devchievements_core::achievements::builtin_repeatable_achievements()
+                let rule_version = match user_rule(achievement_id) {
+                    Some(rule) => i64::from(rule.version),
+                    None => devchievements_core::achievements::builtin_repeatable_achievements()
                         .into_iter()
                         .find(|a| a.achievement_id == *achievement_id)
                         .map(|a| i64::from(a.rule_version))
-                        .unwrap_or(1);
+                        .unwrap_or(1),
+                };
                 let result = sqlx::query(
                     "INSERT OR IGNORE INTO repeatable_achievement_events
                         (achievement_id, triggering_event_id, unlocked_at, rule_version,
@@ -570,10 +614,23 @@ async fn ingest_commit_inner(
                 if result.rows_affected() == 0 {
                     continue;
                 }
-                let payload = serde_json::json!({
-                    "achievement_id": achievement_id,
-                    "triggering_event_id": triggering_event_id,
-                })
+                // A user's repeatable achievement is one they built to be told about,
+                // so its row says so; the built-in "Commit Complete" stays a quiet
+                // tally (spec 16.4). The display fields travel in the row because the
+                // delivery side has no access to the settings document.
+                let payload = match user_rule(achievement_id) {
+                    Some(rule) => serde_json::json!({
+                        "achievement_id": achievement_id,
+                        "triggering_event_id": triggering_event_id,
+                        "name": rule.name,
+                        "rarity": rule.rarity.as_str(),
+                        "popup": true,
+                    }),
+                    None => serde_json::json!({
+                        "achievement_id": achievement_id,
+                        "triggering_event_id": triggering_event_id,
+                    }),
+                }
                 .to_string();
                 ("achievement_triggered", payload)
             }
@@ -588,6 +645,15 @@ async fn ingest_commit_inner(
                 } else {
                     "realtime"
                 };
+                // Spec 13.4: the unlock records the rule version that produced it.
+                let rule_version = match user_rule(achievement_id) {
+                    Some(rule) => i64::from(rule.version),
+                    None => devchievements_core::achievements::builtin_achievements()
+                        .into_iter()
+                        .find(|a| a.achievement_id == *achievement_id)
+                        .map(|a| i64::from(a.rule_version))
+                        .unwrap_or(1),
+                };
                 sqlx::query(
                     "INSERT OR IGNORE INTO unlocked_achievements
                         (achievement_id, unlocked_at, unlock_source, rule_version,
@@ -597,15 +663,23 @@ async fn ingest_commit_inner(
                 .bind(achievement_id)
                 .bind(now_ms)
                 .bind(source_name)
-                .bind(1_i64)
+                .bind(rule_version)
                 .bind(event.event_id.as_str())
                 .execute(&mut *tx)
                 .await?;
 
-                (
-                    "achievement_unlocked",
-                    format!("{{\"achievement_id\":\"{achievement_id}\"}}"),
-                )
+                let payload = match user_rule(achievement_id) {
+                    // The delivery side cannot read the settings document, so a user
+                    // achievement's name and rarity travel with the row; otherwise
+                    // every one of them would be shown as a Common with a made-up title.
+                    Some(rule) => serde_json::json!({
+                        "achievement_id": achievement_id,
+                        "name": rule.name,
+                        "rarity": rule.rarity.as_str(),
+                    }),
+                    None => serde_json::json!({ "achievement_id": achievement_id }),
+                };
+                ("achievement_unlocked", payload.to_string())
             }
         };
 
@@ -626,10 +700,15 @@ async fn ingest_commit_inner(
                 }
                 // A plain commit is not a reward, so it never appears in a summary.
                 SideEffectKind::CommitRecorded => {}
-                // A repeatable completion is not an unlock summary: it happens on
+                // The built-in repeatable is not an unlock summary: it happens on
                 // ordinary commits, and folding it in would turn a quiet replay back
-                // into a stream of "you were away" summaries (spec 16.3/16.4).
-                SideEffectKind::RepeatableAchievementTriggered { .. } => {}
+                // into a stream of "you were away" summaries (spec 16.3/16.4). A
+                // user's own repeatable is a reward they asked to hear about.
+                SideEffectKind::RepeatableAchievementTriggered { achievement_id, .. } => {
+                    if user_rule(achievement_id).is_some() {
+                        digest_unlocks.push(achievement_id.clone());
+                    }
+                }
             }
             continue;
         }
@@ -656,9 +735,18 @@ async fn ingest_commit_inner(
 
     if !digest_unlocks.is_empty() {
         let notification_id = format!("digest:{}", event.event_id.as_str());
+        // Names of user achievements travel with the summary for the same reason they
+        // travel with a celebration: delivery cannot read the settings document.
+        let titles: serde_json::Map<String, serde_json::Value> = digest_unlocks
+            .iter()
+            .filter_map(|id| {
+                user_rule(id).map(|rule| (id.clone(), serde_json::Value::from(rule.name.clone())))
+            })
+            .collect();
         let payload = serde_json::json!({
             "events": 1,
             "unlocks": digest_unlocks,
+            "titles": titles,
         })
         .to_string();
 
@@ -774,11 +862,12 @@ async fn take_pre_migration_backup(pool: &SqlitePool, from_version: i64) -> Stor
     Ok(())
 }
 
-/// Milliseconds since the epoch, for a backup filename.
+/// Milliseconds since the epoch, for a backup filename and a backfill timestamp.
 ///
-/// Local to this function on purpose: the rest of the crate takes the clock from the
-/// caller, but a filename is not business logic and threading a clock through the
-/// migration signature to name a file would be worse than this one call.
+/// Local to the migration on purpose: the rest of the crate takes the clock from the
+/// caller, but neither a filename nor "when the upgrade learned this" is business
+/// logic, and threading a clock through every `migrate` caller for them would be
+/// worse than this one call.
 fn now_millis_for_backup() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -829,6 +918,34 @@ pub async fn migrate(pool: &SqlitePool) -> StorageResult<()> {
         backfill_global_days(pool).await?;
     }
 
+    // Schema 6: before it, the per-repository day row was written with the USER's day
+    // total, so those rows are wrong in every database that saw two repositories on
+    // one day. They are recomputed from the event log, the same way a projection
+    // rebuild does it; the global rows, which were always incremented correctly, are
+    // left alone and the longest streak is derived from them.
+    if previous.is_some_and(|v| v < 6) {
+        repair_repository_days(pool).await?;
+        let mut tx = pool.begin().await?;
+        crate::streaks::recompute_longest_streak(&mut tx).await?;
+        tx.commit().await?;
+    }
+
+    // A larger built-in catalogue is judged against the history already stored, once,
+    // silently (spec 13.3 `full_history`, 13.4). A fresh database has nothing to judge
+    // and simply records the version.
+    let catalogue = crate::backfill::recorded_catalogue_version(pool).await?;
+    if catalogue.is_none_or(|v| v < devchievements_core::achievements::CATALOGUE_VERSION) {
+        if event_count(pool).await? > 0 {
+            let recorded =
+                crate::backfill::backfill_builtins(pool, now_millis_for_backup()).await?;
+            if !recorded.is_empty() {
+                println!("BACKFILL unlocked={}", recorded.join(","));
+            }
+        } else {
+            crate::backfill::record_catalogue_version(pool).await?;
+        }
+    }
+
     sqlx::query(
         "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -836,6 +953,50 @@ pub async fn migrate(pool: &SqlitePool) -> StorageResult<()> {
     .bind(schema::SCHEMA_VERSION.to_string())
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+/// Recompute the per-repository day rows that the event log can account for.
+///
+/// Same derivation as [`crate::projections::rebuild_from_events`]: one row per
+/// repository and local date, counting `CommitCreated` events, with the rank
+/// recomputed on the official table. Rows with no events behind them are left as
+/// they are rather than deleted: a repair must never turn "a number we doubt" into
+/// "no number at all".
+async fn repair_repository_days(pool: &SqlitePool) -> StorageResult<()> {
+    let mut tx = pool.begin().await?;
+    let rows = sqlx::query(
+        "SELECT canonical_repository_id, local_date, COUNT(*) AS commits,
+                MAX(timezone) AS timezone, MAX(date_policy) AS date_policy,
+                MAX(received_at) AS updated_at
+         FROM events WHERE event_type = 'CommitCreated'
+         GROUP BY canonical_repository_id, local_date",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let thresholds = devchievements_daily_rank::DailyRankThresholds::official();
+    for row in rows {
+        let commits: i64 = row.get("commits");
+        sqlx::query(
+            "INSERT INTO daily_projection
+                (canonical_repository_id, local_date, commit_count, daily_rank,
+                 timezone, date_policy, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(canonical_repository_id, local_date) DO UPDATE SET
+                commit_count = excluded.commit_count,
+                daily_rank   = excluded.daily_rank",
+        )
+        .bind(row.get::<String, _>("canonical_repository_id"))
+        .bind(row.get::<String, _>("local_date"))
+        .bind(commits)
+        .bind(thresholds.rank_for(commits as u32).map(|r| r.as_str()))
+        .bind(row.get::<String, _>("timezone"))
+        .bind(row.get::<i64, _>("date_policy"))
+        .bind(row.get::<i64, _>("updated_at"))
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

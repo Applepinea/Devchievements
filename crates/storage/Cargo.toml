@@ -18,6 +18,8 @@ devchievements-daily-rank = { path = "../daily-rank" }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# Tests build instants from civil dates; same bundled-TZDB build the core uses.
+jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 
 [lints]
 workspace = true

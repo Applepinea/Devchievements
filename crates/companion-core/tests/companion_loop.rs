@@ -987,3 +987,156 @@ async fn a_weekend_replay_produces_no_windows() {
 
     fx.cleanup();
 }
+
+#[tokio::test]
+async fn a_user_achievement_is_announced_with_its_own_name_and_rarity() {
+    // Spec 22: rarity and repetition are part of the rule. Before this, a user unlock
+    // reached the popup as a Common titled after its id.
+    let fx = Fixture::new("user-popup").await;
+    let mut companion = fx.companion();
+    let rule = |json: &str| {
+        devchievements_achievements::definition::from_json(
+            json,
+            &[],
+            devchievements_achievements::builder::ComplexityLimits::default(),
+        )
+        .expect("rule")
+    };
+    companion.replace_user_rules(vec![
+        rule(
+            r#"{"id":"opening-move","name":"Opening Move","description":"","rarity":"epic",
+                "rule":{"op":"condition","metric":"commits","at_least":1}}"#,
+        ),
+        rule(
+            r#"{"id":"every-two","name":"Every Second Commit","description":"","repeatable":true,
+                "rule":{"op":"condition","metric":"daily_commits","at_least":2}}"#,
+        ),
+    ]);
+
+    push_record(&fx.spool, "evt-u1", &"1".repeat(40), now_ms(), 1);
+    companion.drain_once(&identity()).await.expect("drain");
+    let processor = OutboxProcessor::new(fx.pool.clone());
+    let mut sink = RecordingSink::default();
+    processor
+        .deliver_pending(&mut sink, 3)
+        .await
+        .expect("deliver");
+    let popup = sink
+        .shown
+        .iter()
+        .find_map(|p| match p {
+            Presentation::Popup(popup) => Some(popup.clone()),
+            _ => None,
+        })
+        .expect("a popup");
+    assert_eq!(popup.title, "Opening Move");
+    assert_eq!(popup.rarity, devchievements_notifications::Rarity::Epic);
+
+    push_record(&fx.spool, "evt-u2", &"2".repeat(40), now_ms(), 1);
+    companion.drain_once(&identity()).await.expect("drain");
+    let mut sink = RecordingSink::default();
+    processor
+        .deliver_pending(&mut sink, 3)
+        .await
+        .expect("deliver");
+    // The second commit also reaches Uncommon for the day; spec 16.6 merges both into
+    // one popup led by the higher rarity, so the user rule appears as a sub-line.
+    let popups: Vec<_> = sink
+        .shown
+        .iter()
+        .filter_map(|p| match p {
+            Presentation::Popup(popup) => Some(popup.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(popups.len(), 1, "one event, one popup");
+    assert_eq!(popups[0].title, "Uncommon Day");
+    assert_eq!(popups[0].others, vec!["Every Second Commit".to_string()]);
+    assert_eq!(popups[0].other_ids, vec!["every-two".to_string()]);
+
+    fx.cleanup();
+}
+
+#[tokio::test]
+async fn the_users_rank_table_decides_the_daily_rank() {
+    // Spec 14.2: with Uncommon raised to three commits, the second commit of the day
+    // is still Common and announces nothing new.
+    let fx = Fixture::new("custom-ranks").await;
+    let mut companion = fx.companion();
+    let table = devchievements_companion_core::thresholds_from_minimums(&[3, 6, 10, 20])
+        .expect("valid table");
+    companion.apply_preferences("Asia/Taipei".to_string(), 0, Some(table));
+    assert!(
+        devchievements_companion_core::thresholds_from_minimums(&[5, 4, 10, 20]).is_none(),
+        "a table that does not ascend is refused, never guessed"
+    );
+
+    push_record(&fx.spool, "evt-r1", &"3".repeat(40), now_ms(), 1);
+    companion.drain_once(&identity()).await.expect("drain");
+    let processor = OutboxProcessor::new(fx.pool.clone());
+    let mut sink = RecordingSink::default();
+    processor
+        .deliver_pending(&mut sink, 3)
+        .await
+        .expect("deliver");
+
+    push_record(&fx.spool, "evt-r2", &"4".repeat(40), now_ms(), 1);
+    companion.drain_once(&identity()).await.expect("drain");
+    let mut sink = RecordingSink::default();
+    processor
+        .deliver_pending(&mut sink, 3)
+        .await
+        .expect("deliver");
+    assert!(
+        sink.shown
+            .iter()
+            .all(|p| !matches!(p, Presentation::Popup(_))),
+        "{:?}",
+        sink.shown
+    );
+    fx.cleanup();
+}
+
+#[test]
+fn an_invalid_configured_zone_falls_back_to_the_system_zone() {
+    assert_eq!(
+        devchievements_companion_core::effective_timezone(Some("Europe/Berlin")),
+        "Europe/Berlin"
+    );
+    let fallback = devchievements_companion_core::effective_timezone(Some("Not/AZone"));
+    assert_eq!(fallback, devchievements_companion_core::system_timezone());
+    assert!(!fallback.is_empty());
+}
+
+#[tokio::test]
+async fn the_extension_snapshot_lists_achievements_and_omits_repositories() {
+    // ADR-0025: the browser popup gets a summary, not the database, and the summary
+    // must not carry what spec 26 keeps on the desktop.
+    let fx = Fixture::new("snapshot").await;
+    push_record(&fx.spool, "evt-s1", &"5".repeat(40), now_ms(), 1);
+    fx.companion().drain_once(&identity()).await.expect("drain");
+
+    let path = devchievements_companion_core::snapshot::write(&fx.pool, &fx.root, &[], 42)
+        .await
+        .expect("written");
+    let text = std::fs::read_to_string(&path).expect("readable");
+    assert!(!text.contains("repos/demo"), "no repository path: {text}");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(value["generatedAt"], 42);
+    assert_eq!(value["totals"]["commits"], 1);
+    let achievements = value["achievements"].as_array().expect("list");
+    let first = achievements
+        .iter()
+        .find(|a| a["id"] == "first_commit")
+        .expect("first commit listed");
+    assert_eq!(first["unlocked"], true);
+    let hidden = achievements
+        .iter()
+        .find(|a| a["id"] == "night_owl")
+        .expect("hidden one listed");
+    assert!(
+        hidden["name"].is_null(),
+        "a locked hidden achievement is not spoiled"
+    );
+    fx.cleanup();
+}

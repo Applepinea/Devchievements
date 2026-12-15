@@ -1,4 +1,4 @@
-﻿//! Outbox state machine and notification ownership protocol (spec 16, 17).
+//! Outbox state machine and notification ownership protocol (spec 16, 17).
 //!
 //! # The problem this solves
 //!
@@ -373,15 +373,62 @@ pub enum FreshnessAction {
 /// this wrong is how a Spool replay after a weekend triggers a pile of "just now"
 /// celebrations.
 pub fn freshness_action(age_ms: i64) -> FreshnessAction {
-    const TEN_MINUTES: i64 = 10 * 60 * 1000;
-    const DAY: i64 = 24 * 60 * 60 * 1000;
+    freshness_action_with(age_ms, FreshnessBands::default())
+}
+
+/// Where the three freshness bands of spec 16.3 begin and end.
+///
+/// The defaults are the spec's: a full notification up to ten minutes, a summary up
+/// to a day, silence after that. The user may move both edges, within limits that
+/// keep the three bands meaningful (ADR-0020's "cost" section asked for this).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreshnessBands {
+    /// Events at most this many minutes old get a full notification.
+    pub full_minutes: u32,
+    /// Events at most this many hours old get a summary; older ones stay silent.
+    pub digest_hours: u32,
+}
+
+impl FreshnessBands {
+    /// The longest "still fresh" window a user may choose.
+    pub const MAX_FULL_MINUTES: u32 = 120;
+    /// The longest summary window a user may choose (a week).
+    pub const MAX_DIGEST_HOURS: u32 = 168;
+
+    /// Clamp user values into a sensible, ordered pair.
+    ///
+    /// The summary window always ends after the full window does; a value of zero
+    /// is raised to the smallest legal one rather than turning a band off silently.
+    pub fn clamped(full_minutes: u32, digest_hours: u32) -> Self {
+        let full_minutes = full_minutes.clamp(1, Self::MAX_FULL_MINUTES);
+        let floor_hours = full_minutes.div_ceil(60).max(1);
+        FreshnessBands {
+            full_minutes,
+            digest_hours: digest_hours.clamp(floor_hours, Self::MAX_DIGEST_HOURS),
+        }
+    }
+}
+
+impl Default for FreshnessBands {
+    fn default() -> Self {
+        FreshnessBands {
+            full_minutes: 10,
+            digest_hours: 24,
+        }
+    }
+}
+
+/// [`freshness_action`] with the user's bands.
+pub fn freshness_action_with(age_ms: i64, bands: FreshnessBands) -> FreshnessAction {
+    let full = i64::from(bands.full_minutes) * 60 * 1000;
+    let digest = i64::from(bands.digest_hours) * 60 * 60 * 1000;
     if age_ms < 0 {
         // Clock skew. Treat as fresh rather than pretending it is ancient, but never
         // claim it is older than it is.
         FreshnessAction::FullNotification
-    } else if age_ms <= TEN_MINUTES {
+    } else if age_ms <= full {
         FreshnessAction::FullNotification
-    } else if age_ms <= DAY {
+    } else if age_ms <= digest {
         FreshnessAction::Digested
     } else {
         FreshnessAction::Silent
@@ -530,6 +577,9 @@ pub struct Popup {
     pub rarity: Rarity,
     /// Sub-lines, at most three (spec 16.6).
     pub others: Vec<String>,
+    /// The ids behind `others`, in the same order, so a localised surface can name
+    /// them in the user's language instead of re-parsing English titles.
+    pub other_ids: Vec<String>,
     /// How many items did not fit and are summarised as "+N".
     pub omitted: usize,
 }
@@ -552,6 +602,7 @@ pub fn present_event(items: Vec<NotificationItem>, had_plain_commit: bool) -> Pr
             primary_id: merged.primary.id.clone(),
             rarity: merged.primary.rarity,
             others: merged.others.iter().map(|i| i.title.clone()).collect(),
+            other_ids: merged.others.iter().map(|i| i.id.clone()).collect(),
             omitted: merged.omitted,
         }),
         None if had_plain_commit => Presentation::SoundOnly,
@@ -752,6 +803,39 @@ mod tests {
     #[test]
     fn negative_age_from_clock_skew_counts_as_fresh() {
         assert_eq!(freshness_action(-5000), FreshnessAction::FullNotification);
+    }
+
+    #[test]
+    fn user_bands_move_both_edges() {
+        let bands = FreshnessBands::clamped(30, 6);
+        assert_eq!(
+            freshness_action_with(29 * 60 * 1000, bands),
+            FreshnessAction::FullNotification
+        );
+        assert_eq!(
+            freshness_action_with(31 * 60 * 1000, bands),
+            FreshnessAction::Digested
+        );
+        assert_eq!(
+            freshness_action_with(7 * 60 * 60 * 1000, bands),
+            FreshnessAction::Silent
+        );
+    }
+
+    #[test]
+    fn user_bands_stay_ordered_and_bounded() {
+        let bands = FreshnessBands::clamped(0, 0);
+        assert_eq!(bands.full_minutes, 1);
+        assert_eq!(bands.digest_hours, 1);
+        let bands = FreshnessBands::clamped(120, 1);
+        assert_eq!(
+            bands.digest_hours, 2,
+            "the summary window ends after the full one"
+        );
+        let bands = FreshnessBands::clamped(9_999, 9_999);
+        assert_eq!(bands.full_minutes, FreshnessBands::MAX_FULL_MINUTES);
+        assert_eq!(bands.digest_hours, FreshnessBands::MAX_DIGEST_HOURS);
+        assert_eq!(FreshnessBands::default(), FreshnessBands::clamped(10, 24));
     }
 
     #[test]

@@ -17,14 +17,15 @@
 ///
 /// Bumped to 2 when the browser-activity counters were added to
 /// `repository_projection`, to 3 for `browser_reports_rejected`, and to 4 for
-/// `daily_global_projection` + `schema_meta.global_commit_total`, and to 5 for
-/// per-event repeatable achievement triggers.
+/// `daily_global_projection` + `schema_meta.global_commit_total`, to 5 for
+/// per-event repeatable achievement triggers, and to 6 when the per-repository day
+/// rows were repaired and the longest streak started being stored (T2, ADR-0023).
 ///
 /// Version 1-4 databases are upgraded in place by `ingest::migrate`: new columns come
 /// from [`COLUMN_UPGRADES`], new tables from [`SCHEMA_SQL`] (`CREATE TABLE IF NOT
 /// EXISTS`), and the new global projection is backfilled from the per-repository rows
 /// that are already correct. Nothing is dropped, so no event and no unlock is lost.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Columns added after version 1, as `(table, column, SQL type)`.
 ///

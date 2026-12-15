@@ -48,6 +48,23 @@ pub struct StateSnapshot {
     pub stars_given_count: u32,
     /// Permanent achievements already unlocked.
     pub unlocked_achievement_ids: Vec<String>,
+    /// The longest run of consecutive active days recorded so far.
+    pub longest_streak_days: u32,
+    /// The run of consecutive active days that contains this event's `local_date`,
+    /// counting that day as active.
+    ///
+    /// Computed by the adapter from the active days around the event, so a commit that
+    /// arrives late (Spool replay, import) still joins the runs on both sides of it.
+    pub streak_through_event_day: u32,
+    /// Distinct repositories that already have a valid commit.
+    pub repositories_with_commits: u32,
+    /// Whether this event's repository already has a valid commit.
+    pub event_repository_has_commits: bool,
+    /// The calendar and clock facts of the commit being evaluated.
+    ///
+    /// Derived from the event's frozen `local_date` and its instant, never from the
+    /// clock, so a replay produces the same moment (spec 12).
+    pub commit_moment: Option<crate::achievements::CommitMoment>,
 }
 
 impl StateSnapshot {
@@ -78,6 +95,10 @@ pub struct ReadSet {
     pub unlocked_achievements: bool,
     /// Needs the user's GitHub totals (merged pull requests, releases, ...).
     pub browser_totals: bool,
+    /// Needs the stored longest streak and the run around the event's day.
+    pub streak: bool,
+    /// Needs the number of repositories with commits.
+    pub repository_breadth: bool,
 }
 
 impl ReadSet {
@@ -88,6 +109,8 @@ impl ReadSet {
         daily_rank_today: true,
         unlocked_achievements: true,
         browser_totals: false,
+        streak: true,
+        repository_breadth: true,
     };
 
     /// The read-set for a GitHub activity reported by the browser extension.
@@ -101,6 +124,10 @@ impl ReadSet {
         daily_rank_today: false,
         unlocked_achievements: true,
         browser_totals: true,
+        // Read so a user rule about streaks or breadth sees the true values when a
+        // browser event happens to be the one that satisfies its other half.
+        streak: true,
+        repository_breadth: true,
     };
 
     /// The read-set for a local merge.
@@ -202,6 +229,8 @@ pub enum BrowserActivity {
     RepositoryCreated,
     /// A star was given.
     StarGiven,
+    /// An issue was opened.
+    IssueOpened,
 }
 
 impl BrowserActivity {
@@ -212,6 +241,7 @@ impl BrowserActivity {
             BrowserActivity::ReleasePublished => "repository_release_count",
             BrowserActivity::RepositoryCreated => "repository_repositories_created_count",
             BrowserActivity::StarGiven => "repository_star_given_count",
+            BrowserActivity::IssueOpened => "repository_issue_opened_count",
         }
     }
 
@@ -231,15 +261,20 @@ impl BrowserActivity {
             repository_created_count: snapshot.repositories_created_count,
             star_given_count: snapshot.stars_given_count,
             // Streaks are derived from days of commits; a browser activity cannot
-            // move one, and reading a zero here cannot relock anything because
-            // already-unlocked achievements are skipped by id.
-            longest_streak_days: 0,
+            // move one, but the recorded value is still the true one, which matters
+            // for a user rule that combines a streak with, say, a merged PR.
+            longest_streak_days: snapshot.longest_streak_days,
+            repositories_with_commits: snapshot.repositories_with_commits,
+            // Not a commit: no day count and no moment, so no per-commit rule fires.
+            daily_commit_count: 0,
+            commit_moment: None,
         };
         match self {
             BrowserActivity::PullRequestMerged => statistics.pull_request_merged_count += 1,
             BrowserActivity::ReleasePublished => statistics.release_count += 1,
             BrowserActivity::RepositoryCreated => statistics.repository_created_count += 1,
             BrowserActivity::StarGiven => statistics.star_given_count += 1,
+            BrowserActivity::IssueOpened => statistics.issue_opened_count += 1,
         }
         statistics
     }
@@ -300,9 +335,25 @@ impl Engine {
             kind: SideEffectKind::CommitRecorded,
         });
 
+        // Spec 12: a streak is a run of consecutive local dates. The adapter measured
+        // the run through this event's day; the record only ever grows.
+        //
+        // A counted commit makes its own day active, so the run is at least one day
+        // even when the adapter reported nothing around it.
+        let longest_streak = snapshot
+            .longest_streak_days
+            .max(snapshot.streak_through_event_day.max(1));
+        if longest_streak > snapshot.longest_streak_days {
+            out.state_changes.push(StateChange {
+                projection: "longest_streak_days".to_string(),
+                payload: longest_streak.to_string(),
+            });
+        }
+
         // Daily rank progression (spec 14.3): only a rank not yet granted today
-        // produces upgrade intents.
-        let thresholds = crate::daily_rank::DailyRankThresholds::official();
+        // produces upgrade intents. The table is the user's (spec 14.2); built-in
+        // achievements below never read it.
+        let thresholds = ctx.config.daily_rank_thresholds();
         let new_rank = thresholds.rank_for(new_daily_total);
         for rank in crate::daily_rank::ranks_newly_reached(snapshot.daily_rank_today, new_rank) {
             out.side_effect_intents.push(SideEffectIntent {
@@ -319,10 +370,10 @@ impl Engine {
 
         // Permanent achievements use the OFFICIAL profile (spec 13.3), so user
         // filters and custom thresholds cannot influence them.
-        let statistics = crate::achievements::StatisticsSnapshot {
-            commit_count: new_repository_total,
-            ..Default::default()
-        };
+        let statistics = Self::commit_statistics(snapshot);
+        debug_assert_eq!(statistics.commit_count, new_repository_total);
+        debug_assert_eq!(statistics.daily_commit_count, new_daily_total);
+        debug_assert_eq!(statistics.longest_streak_days, longest_streak);
         let unlocks = crate::achievements::evaluate(
             &crate::achievements::builtin_achievements(),
             &statistics,
@@ -365,11 +416,27 @@ impl Engine {
             });
         }
 
-        // The context is part of the contract even when unused today; reference it
-        // so the signature cannot silently drift from the spec.
-        let _ = ctx.config.config_version();
-
         out
+    }
+
+    /// The statistics a commit is judged against, exactly as [`Self::evaluate_commit`]
+    /// builds them.
+    ///
+    /// Exposed so the storage adapter can judge the user's own rules on the same
+    /// numbers the built-ins saw, instead of rebuilding them and drifting.
+    pub fn commit_statistics(snapshot: &StateSnapshot) -> crate::achievements::StatisticsSnapshot {
+        crate::achievements::StatisticsSnapshot {
+            commit_count: snapshot.repository_commit_count.saturating_add(1),
+            daily_commit_count: snapshot.daily_commit_count.saturating_add(1),
+            longest_streak_days: snapshot
+                .longest_streak_days
+                .max(snapshot.streak_through_event_day.max(1)),
+            repositories_with_commits: snapshot
+                .repositories_with_commits
+                .saturating_add(u32::from(!snapshot.event_repository_has_commits)),
+            commit_moment: snapshot.commit_moment,
+            ..Default::default()
+        }
     }
 
     /// Evaluate one activity reported by the browser extension (spec 2.3).
@@ -395,6 +462,7 @@ impl Engine {
             BrowserActivity::ReleasePublished => statistics.release_count,
             BrowserActivity::RepositoryCreated => statistics.repository_created_count,
             BrowserActivity::StarGiven => statistics.star_given_count,
+            BrowserActivity::IssueOpened => statistics.issue_opened_count,
         };
         out.state_changes.push(StateChange {
             projection: activity.counter_projection().to_string(),
@@ -493,8 +561,8 @@ mod tests {
             let out = Engine.evaluate_commit(&StateSnapshot::default(), &commit(), "e1", ctx);
             assert_eq!(
                 out.state_changes.len(),
-                3,
-                "repo total, daily total, daily rank"
+                4,
+                "repo total, daily total, longest streak, daily rank"
             );
             let kinds: Vec<&SideEffectKind> =
                 out.side_effect_intents.iter().map(|i| &i.kind).collect();
@@ -749,6 +817,212 @@ mod tests {
                 out.side_effect_intents
             );
         });
+    }
+
+    fn unlocked_ids(out: &crate::EngineOutput) -> Vec<String> {
+        out.side_effect_intents
+            .iter()
+            .filter_map(|i| match &i.kind {
+                SideEffectKind::AchievementUnlocked { achievement_id, .. } => {
+                    Some(achievement_id.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_seventh_consecutive_day_unlocks_one_week() {
+        // T2: the streak achievements used to be unreachable because the snapshot
+        // always said zero.
+        with_ctx(|ctx| {
+            let snapshot = StateSnapshot {
+                repository_commit_count: 40,
+                longest_streak_days: 6,
+                streak_through_event_day: 7,
+                event_repository_has_commits: true,
+                repositories_with_commits: 1,
+                unlocked_achievement_ids: vec![
+                    "first_commit".to_string(),
+                    "commits_10".to_string(),
+                    "streak_3".to_string(),
+                ],
+                ..Default::default()
+            };
+            let out = Engine.evaluate_commit(&snapshot, &commit(), "e7", ctx);
+            assert_eq!(unlocked_ids(&out), vec!["streak_7".to_string()]);
+            let streak: Vec<&StateChange> = out
+                .state_changes
+                .iter()
+                .filter(|c| c.projection == "longest_streak_days")
+                .collect();
+            assert_eq!(streak.len(), 1);
+            assert_eq!(streak[0].payload, "7");
+        });
+    }
+
+    #[test]
+    fn a_shorter_run_never_lowers_the_record() {
+        with_ctx(|ctx| {
+            let snapshot = StateSnapshot {
+                longest_streak_days: 30,
+                streak_through_event_day: 2,
+                ..Default::default()
+            };
+            let out = Engine.evaluate_commit(&snapshot, &commit(), "e1", ctx);
+            assert!(
+                out.state_changes
+                    .iter()
+                    .all(|c| c.projection != "longest_streak_days"),
+                "{:?}",
+                out.state_changes
+            );
+        });
+    }
+
+    #[test]
+    fn the_twentieth_commit_of_a_day_is_a_legendary_day() {
+        with_ctx(|ctx| {
+            let snapshot = StateSnapshot {
+                repository_commit_count: 200,
+                daily_commit_count: 19,
+                daily_rank_today: Some(crate::daily_rank::DailyRank::Epic),
+                longest_streak_days: 1,
+                streak_through_event_day: 1,
+                event_repository_has_commits: true,
+                repositories_with_commits: 1,
+                unlocked_achievement_ids: vec![
+                    "first_commit".to_string(),
+                    "commits_10".to_string(),
+                    "commits_100".to_string(),
+                ],
+                ..Default::default()
+            };
+            let out = Engine.evaluate_commit(&snapshot, &commit(), "e20", ctx);
+            assert_eq!(unlocked_ids(&out), vec!["legendary_day".to_string()]);
+        });
+    }
+
+    #[test]
+    fn a_commit_at_two_in_the_morning_is_a_night_owl() {
+        with_ctx(|ctx| {
+            let snapshot = StateSnapshot {
+                unlocked_achievement_ids: vec!["first_commit".to_string()],
+                commit_moment: Some(crate::achievements::CommitMoment {
+                    weekday: 2,
+                    month: 6,
+                    day: 9,
+                    local_minute: Some(2 * 60),
+                }),
+                ..Default::default()
+            };
+            let out = Engine.evaluate_commit(&snapshot, &commit(), "e1", ctx);
+            assert_eq!(unlocked_ids(&out), vec!["night_owl".to_string()]);
+        });
+    }
+
+    #[test]
+    fn a_third_repository_unlocks_juggler_but_a_known_one_does_not() {
+        with_ctx(|ctx| {
+            let mut snapshot = StateSnapshot {
+                repositories_with_commits: 2,
+                event_repository_has_commits: true,
+                unlocked_achievement_ids: vec!["first_commit".to_string()],
+                ..Default::default()
+            };
+            let known = Engine.evaluate_commit(&snapshot, &commit(), "e1", ctx);
+            assert!(!unlocked_ids(&known).contains(&"repositories_3".to_string()));
+            snapshot.event_repository_has_commits = false;
+            let new = Engine.evaluate_commit(&snapshot, &commit(), "e2", ctx);
+            assert!(unlocked_ids(&new).contains(&"repositories_3".to_string()));
+        });
+    }
+
+    #[derive(Debug)]
+    struct LowLegendary;
+    impl ConfigurationProvider for LowLegendary {
+        fn config_version(&self) -> u64 {
+            2
+        }
+        fn daily_rank_thresholds(&self) -> crate::daily_rank::DailyRankThresholds {
+            use crate::daily_rank::DailyRank;
+            crate::daily_rank::DailyRankThresholds::custom(vec![
+                (1, DailyRank::Common),
+                (2, DailyRank::Uncommon),
+                (3, DailyRank::Rare),
+                (4, DailyRank::Epic),
+                (5, DailyRank::Legendary),
+            ])
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn custom_thresholds_move_the_daily_rank_but_not_legendary_day() {
+        // Spec 14.2 and 13.3 together: the user's table decides the rank; the
+        // built-in Legendary Day still needs twenty.
+        let clock = FixedClock(1_700_000_000_000);
+        let tz = StubTimezone;
+        let mut ids = Counter::default();
+        let cfg = LowLegendary;
+        let ctx = InjectedContext {
+            clock: &clock,
+            timezone: &tz,
+            ids: &mut ids,
+            config: &cfg,
+        };
+        let snapshot = StateSnapshot {
+            daily_commit_count: 4,
+            daily_rank_today: Some(crate::daily_rank::DailyRank::Epic),
+            unlocked_achievement_ids: vec!["first_commit".to_string()],
+            ..Default::default()
+        };
+        let out = Engine.evaluate_commit(&snapshot, &commit(), "e5", &ctx);
+        let ranks: Vec<_> = out
+            .side_effect_intents
+            .iter()
+            .filter_map(|i| match &i.kind {
+                SideEffectKind::DailyRankUpgrade { rank } => Some(*rank),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ranks, vec![crate::daily_rank::DailyRank::Legendary]);
+        assert!(!unlocked_ids(&out).contains(&"legendary_day".to_string()));
+    }
+
+    #[test]
+    fn an_opened_issue_moves_its_counter_and_unlocks_bug_reporter() {
+        with_ctx(|ctx| {
+            let out = Engine.evaluate_browser_event(
+                &StateSnapshot::default(),
+                BrowserActivity::IssueOpened,
+                "i1",
+                ctx,
+            );
+            assert_eq!(
+                out.state_changes[0].projection,
+                "repository_issue_opened_count"
+            );
+            assert_eq!(unlocked_ids(&out), vec!["first_issue".to_string()]);
+        });
+    }
+
+    #[test]
+    fn commit_statistics_match_what_the_engine_judged() {
+        let snapshot = StateSnapshot {
+            repository_commit_count: 9,
+            daily_commit_count: 2,
+            longest_streak_days: 4,
+            streak_through_event_day: 5,
+            repositories_with_commits: 1,
+            event_repository_has_commits: false,
+            ..Default::default()
+        };
+        let stats = Engine::commit_statistics(&snapshot);
+        assert_eq!(stats.commit_count, 10);
+        assert_eq!(stats.daily_commit_count, 3);
+        assert_eq!(stats.longest_streak_days, 5);
+        assert_eq!(stats.repositories_with_commits, 2);
     }
 
     /// The repeatable triggers in an output, as `(achievement, event)` pairs.

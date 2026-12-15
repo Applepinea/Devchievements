@@ -97,6 +97,51 @@ pub struct ConfigDocument {
     /// UI language: `system`, `en` or `zh-CN`.
     #[serde(default = "default_language")]
     pub language: String,
+    /// Day boundary in minutes after local midnight (spec 12).
+    #[serde(default)]
+    pub day_start_minutes: u16,
+    /// The user's daily-rank minimums for Uncommon, Rare, Epic and Legendary
+    /// (spec 14.2). Absent means the official table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_rank_thresholds: Option<Vec<u32>>,
+    /// How late arrivals are presented (spec 16.3).
+    #[serde(default)]
+    pub digest: DigestPreferences,
+}
+
+/// How events that arrive late are presented (spec 16.3).
+///
+/// Every field is defaulted so an export written before this existed still imports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DigestPreferences {
+    /// Events at most this many minutes old still get a full celebration.
+    #[serde(default = "default_fresh_minutes")]
+    pub fresh_minutes: u32,
+    /// Events at most this many hours old are summarised; older ones are silent.
+    #[serde(default = "default_digest_hours")]
+    pub digest_hours: u32,
+    /// Show the summary in a small window instead of only in the tray tooltip.
+    #[serde(default)]
+    pub window: bool,
+}
+
+fn default_fresh_minutes() -> u32 {
+    10
+}
+
+fn default_digest_hours() -> u32 {
+    24
+}
+
+impl Default for DigestPreferences {
+    fn default() -> Self {
+        DigestPreferences {
+            fresh_minutes: default_fresh_minutes(),
+            digest_hours: default_digest_hours(),
+            window: false,
+        }
+    }
 }
 
 impl Default for ConfigDocument {
@@ -117,6 +162,9 @@ impl Default for ConfigDocument {
             start_hidden: true,
             start_with_windows: false,
             language: default_language(),
+            day_start_minutes: 0,
+            daily_rank_thresholds: None,
+            digest: DigestPreferences::default(),
         }
     }
 }

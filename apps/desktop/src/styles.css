@@ -148,6 +148,15 @@ button:disabled { opacity: .6; cursor: default; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; opacity: .62; }
 .card.unlocked { opacity: 1; border-color: #33405a; }
 .card p { margin: 6px 0 0; }
+.card .badge + .badge { margin-left: 4px; }
+/* Rarity is a left edge, not a background: the text must stay readable at .62 opacity. */
+.card.rarity-uncommon { border-left: 3px solid #4caf7a; }
+.card.rarity-rare { border-left: 3px solid #4a8fe0; }
+.card.rarity-epic { border-left: 3px solid #a46be0; }
+.card.rarity-legendary { border-left: 3px solid var(--gold); }
+.progress { height: 6px; margin-top: 8px; background: #20242c; border-radius: 999px; overflow: hidden; }
+.progress-fill { height: 100%; background: var(--accent); }
+.check-list { list-style: none; padding: 0; margin: 4px 0; display: grid; gap: 4px; max-height: 160px; overflow: auto; }
 
 .badge {
   background: var(--gold);
@@ -204,6 +213,12 @@ html, body { margin: 0; height: 100%; background: transparent; }
 
 /* The card cannot exceed the window, so text truncates rather than pushing it wider. */
 .popup-text { min-width: 0; flex: 1; }
+
+/* Rarity shows as a thin accent on the icon edge; the card itself stays quiet. */
+.popup.rarity-uncommon .popup-icon { border-left: 2px solid #4caf7a; }
+.popup.rarity-rare .popup-icon { border-left: 2px solid #4a8fe0; }
+.popup.rarity-epic .popup-icon { border-left: 2px solid #a46be0; }
+.popup.rarity-legendary .popup-icon { border-left: 2px solid #e0b84a; }
 
 .popup-icon {
   flex: 0 0 auto;

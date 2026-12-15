@@ -272,6 +272,7 @@ pub fn show(title: &str, body: &str, tag: &str) -> Result<(), ToastError> {
 ///
 /// Exists for diagnostics: probing a known-good identifier separates a broken
 /// registration of ours from a process that cannot use toasts at all.
+#[cfg(windows)]
 pub fn show_with_aumid(aumid: &str, title: &str, body: &str) -> Result<(), ToastError> {
     use windows::core::HSTRING;
     use windows::UI::Notifications::{
@@ -317,6 +318,7 @@ pub fn show_with_aumid(_aumid: &str, _title: &str, _body: &str) -> Result<(), To
 ///
 /// Prints each step's result because the API reports one opaque HRESULT for very
 /// different failures, and guessing which step failed has already cost time.
+#[cfg(windows)]
 pub fn selftest() -> Vec<String> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;

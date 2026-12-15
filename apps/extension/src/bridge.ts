@@ -124,3 +124,90 @@ export function forward(event: BrowserEvent): Promise<BridgeOutcome> {
     });
   });
 }
+
+/** The desktop app's summary, as the native host hands it over (ADR-0025). */
+export interface DesktopSnapshot {
+  version: number;
+  generatedAt: number;
+  totals: {
+    commits: number;
+    longestStreakDays: number;
+    repositories: number;
+    pullRequestsMerged: number;
+    releases: number;
+    issuesOpened: number;
+  };
+  achievements: {
+    id: string;
+    /** Null while hidden and locked: the popup must not spoil it. */
+    name: string | null;
+    description: string | null;
+    rarity: string;
+    hidden: boolean;
+    unlocked: boolean;
+    unlockedAt: number | null;
+    source: "builtin" | "user";
+  }[];
+}
+
+/** What asking the desktop app produced. */
+export type SnapshotOutcome =
+  | { snapshot: DesktopSnapshot }
+  | { snapshot: null; reason: string };
+
+/**
+ * Read a host reply to a summary query.
+ *
+ * Checked field by field rather than cast: the file is written by another program,
+ * and a popup that renders `undefined` is worse than one that says it has nothing.
+ */
+export function parseSnapshotReply(reply: unknown): SnapshotOutcome {
+  const value = (reply ?? {}) as { snapshot?: unknown; reason?: unknown };
+  const snapshot = value.snapshot as Partial<DesktopSnapshot> | null | undefined;
+  if (
+    snapshot &&
+    typeof snapshot === "object" &&
+    snapshot.version === 1 &&
+    typeof snapshot.generatedAt === "number" &&
+    snapshot.totals &&
+    Array.isArray(snapshot.achievements)
+  ) {
+    return { snapshot: snapshot as DesktopSnapshot };
+  }
+  return {
+    snapshot: null,
+    reason: typeof value.reason === "string" ? value.reason : "no summary from the desktop app",
+  };
+}
+
+/** Ask the desktop app (through the host) for its summary. Never throws. */
+export function query(): Promise<SnapshotOutcome> {
+  return new Promise((resolve) => {
+    let port: chrome.runtime.Port;
+    try {
+      port = chrome.runtime.connectNative(NATIVE_HOST);
+    } catch (error) {
+      resolve({ snapshot: null, reason: String(error) });
+      return;
+    }
+    let settled = false;
+    const finish = (outcome: SnapshotOutcome) => {
+      if (settled) return;
+      settled = true;
+      try {
+        port.disconnect();
+      } catch {
+        // Already gone.
+      }
+      resolve(outcome);
+    };
+    port.onDisconnect.addListener(() => {
+      finish({
+        snapshot: null,
+        reason: chrome.runtime.lastError?.message ?? "host closed the port",
+      });
+    });
+    port.onMessage.addListener((reply: unknown) => finish(parseSnapshotReply(reply)));
+    port.postMessage({ type: "devch:query" });
+  });
+}

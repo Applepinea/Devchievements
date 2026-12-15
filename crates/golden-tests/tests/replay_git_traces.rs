@@ -294,7 +294,8 @@ fn the_engine_reacts_only_to_commits_that_should_count() {
         snapshot.daily_rank_today,
         Some(daily_rank::DailyRank::Uncommon)
     );
-    assert_eq!(achievements::builtin_achievements().len(), 9);
+    // 9 launch achievements plus the 17 of catalogue version 2 (ADR-0023).
+    assert_eq!(achievements::builtin_achievements().len(), 26);
 }
 
 #[derive(Debug)]

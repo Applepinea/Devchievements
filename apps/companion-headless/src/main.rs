@@ -122,13 +122,52 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let pool = devchievements_storage::open(&data_dir.join("companion.db")).await?;
     devchievements_storage::ingest::migrate(&pool).await?;
 
-    let mut config = CompanionConfig::new(data_dir.join("spool"), "Asia/Taipei");
+    let settings: Option<serde_json::Value> =
+        std::fs::read_to_string(data_dir.join("settings.json"))
+            .ok()
+            .and_then(|text| {
+                serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')).ok()
+            });
+    // Spec 12: the user's zone (or the system's) and day boundary, never a constant.
+    let timezone = devchievements_companion_core::effective_timezone(
+        settings
+            .as_ref()
+            .and_then(|v| v.get("timezone"))
+            .and_then(|v| v.as_str()),
+    );
+    println!("TIMEZONE {timezone}");
+    let mut config = CompanionConfig::new(data_dir.join("spool"), timezone);
+    config.day_start_minutes = settings
+        .as_ref()
+        .and_then(|v| v.get("dayStartMinutes"))
+        .and_then(|v| v.as_u64())
+        .and_then(|m| u16::try_from(m).ok())
+        .filter(|m| *m <= devchievements_core::timezone::MAX_DAY_START_MINUTES)
+        .unwrap_or(0);
+    config.daily_rank_thresholds = settings
+        .as_ref()
+        .and_then(|v| v.get("dailyRankThresholds"))
+        .and_then(|v| serde_json::from_value::<Vec<u32>>(v.clone()).ok())
+        .and_then(|m| devchievements_companion_core::thresholds_from_minimums(&m));
+    // Spec 16.3: where the full / summary / silent bands begin, if the user moved them.
+    if let Some(digest) = settings.as_ref().and_then(|v| v.get("digest")) {
+        let field = |name: &str, default: u32| {
+            digest
+                .get(name)
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(default)
+        };
+        config.freshness = devchievements_notifications::FreshnessBands::clamped(
+            field("freshMinutes", 10),
+            field("digestHours", 24),
+        );
+    }
     // Spec 22: the user's own rules live in the settings document. The GUI refreshes
     // them before every drain; the headless companion reads them once, because it is
     // short-lived by design.
-    config.user_rules = std::fs::read_to_string(data_dir.join("settings.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+    config.user_rules = settings
+        .as_ref()
         .and_then(|value| {
             serde_json::from_value(
                 value
@@ -167,6 +206,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     let mut sink = StdoutSink { shown: 0 };
 
+    let mut first_pass = true;
     loop {
         let report = companion.drain_once(&identity).await?;
         println!(
@@ -184,6 +224,25 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         if shown > 0 || unknown > 0 {
             println!("DELIVER shown={shown} unknown={unknown}");
         }
+
+        // ADR-0025: the summary the browser extension reads, refreshed after a change.
+        if report.ingested > 0 || first_pass {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            if let Err(e) = devchievements_companion_core::snapshot::write(
+                companion.pool(),
+                &data_dir,
+                &companion.config().user_rules,
+                now,
+            )
+            .await
+            {
+                println!("SNAPSHOT failed: {e}");
+            }
+        }
+        first_pass = false;
 
         println!("READY");
         if once || loop_ms == 0 {

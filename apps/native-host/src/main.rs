@@ -116,6 +116,13 @@ fn handle(raw: &[u8]) -> serde_json::Value {
         return serde_json::json!({ "type": "devch:ack", "stored": false, "reason": "invalid json" });
     };
 
+    // The popup asks what the desktop has unlocked (ADR-0025). The answer is the
+    // summary file the companion writes; this host never opens the database, so the
+    // companion stays its only reader and writer.
+    if value.get("type").and_then(|t| t.as_str()) == Some("devch:query") {
+        return snapshot_reply();
+    }
+
     let Some(payload) = value.get("payload") else {
         return serde_json::json!({ "type": "devch:ack", "stored": false, "reason": "missing payload" });
     };
@@ -192,6 +199,31 @@ fn handle(raw: &[u8]) -> serde_json::Value {
     }
 }
 
+/// The browser refuses a host message over 1 MB; stay well below it.
+const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024;
+
+/// Reply with the companion's summary, or say why there is none.
+fn snapshot_reply() -> serde_json::Value {
+    let none = |reason: &str| serde_json::json!({ "type": "devch:snapshot", "snapshot": null, "reason": reason });
+    let Some(dir) = data_dir() else {
+        return none("no data directory");
+    };
+    let path = dir.join("extension-snapshot.json");
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.len() > MAX_SNAPSHOT_BYTES => return none("summary too large"),
+        Ok(_) => {}
+        // The companion writes it after its first drain; until then there is nothing.
+        Err(_) => return none("the desktop app has not written a summary yet"),
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return none("summary unreadable");
+    };
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(snapshot) => serde_json::json!({ "type": "devch:snapshot", "snapshot": snapshot }),
+        Err(_) => none("summary is not valid JSON"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +231,10 @@ mod tests {
     fn reply(bytes: &[u8]) -> serde_json::Value {
         handle(bytes)
     }
+
+    /// `DEVCH_DATA_DIR` is process-wide and tests run in parallel; every test that
+    /// sets it holds this lock, or one test reads the directory another just chose.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn the_shipping_extension_is_accepted() {
@@ -249,6 +285,7 @@ mod tests {
 
     #[test]
     fn a_valid_report_is_stored() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("devch-host-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::env::set_var("DEVCH_DATA_DIR", &dir);
@@ -294,5 +331,35 @@ mod tests {
         .to_string();
         let out = reply(raw.as_bytes());
         assert_eq!(out["stored"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn a_query_is_answered_with_the_summary_and_nothing_else() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("devch-host-q-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::env::set_var("DEVCH_DATA_DIR", &dir);
+
+        let out = reply(br#"{"type":"devch:query"}"#);
+        assert_eq!(out["type"], "devch:snapshot");
+        assert!(out["snapshot"].is_null());
+        assert!(
+            out["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("not written")),
+            "{out}"
+        );
+
+        std::fs::write(
+            dir.join("extension-snapshot.json"),
+            r#"{"version":1,"generatedAt":5,"totals":{"commits":3},"achievements":[]}"#,
+        )
+        .expect("write");
+        let out = reply(br#"{"type":"devch:query"}"#);
+        assert_eq!(out["snapshot"]["totals"]["commits"], 3);
+        // A query never touches the Spool.
+        assert!(!dir.join("spool").exists());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

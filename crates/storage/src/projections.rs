@@ -266,21 +266,25 @@ pub async fn apply_state_changes(
             }
 
             "daily_commit_count" => {
-                let value: i64 = change.payload.parse().unwrap_or(0);
+                // The payload is the USER's new day total (the Engine read the global
+                // day). It must not be written into the per-repository row: doing so
+                // gave repository B "5 commits today" after three in A and two in B,
+                // and the Activity page, which sums these rows, showed 14 for a
+                // six-commit day. Same class of bug as `global_commit_total` above,
+                // same fix: the per-repository row is incremented.
                 sqlx::query(
                     "INSERT INTO daily_projection
                         (canonical_repository_id, local_date, commit_count, daily_rank,
                          timezone, date_policy, updated_at)
-                     VALUES (?, ?, ?, NULL, ?, ?, ?)
+                     VALUES (?, ?, 1, NULL, ?, ?, ?)
                      ON CONFLICT(canonical_repository_id, local_date) DO UPDATE SET
-                        commit_count = excluded.commit_count,
+                        commit_count = commit_count + 1,
                         timezone     = excluded.timezone,
                         date_policy  = excluded.date_policy,
                         updated_at   = excluded.updated_at",
                 )
                 .bind(event.canonical_repository_id.as_str())
                 .bind(event.local_date.as_str())
-                .bind(value)
                 .bind(&event.timezone)
                 .bind(i64::from(event.date_policy))
                 .bind(now_ms)
@@ -330,6 +334,11 @@ pub async fn apply_state_changes(
                 .bind(event.local_date.as_str())
                 .execute(&mut **tx)
                 .await?;
+            }
+
+            "longest_streak_days" => {
+                let days: u32 = change.payload.parse().unwrap_or(0);
+                crate::streaks::write_longest_streak(tx, days).await?;
             }
 
             other => {
@@ -515,6 +524,9 @@ pub async fn rebuild_from_events(pool: &SqlitePool, now_ms: i64) -> StorageResul
         .execute(&mut *tx)
         .await?;
     }
+
+    // Derived from the global days just written, so a rebuild and live ingestion agree.
+    crate::streaks::recompute_longest_streak(&mut tx).await?;
 
     tx.commit().await?;
     Ok(replayed)

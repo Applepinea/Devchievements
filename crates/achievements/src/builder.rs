@@ -38,6 +38,46 @@ pub enum UserMetric {
     Releases,
     /// Longest consecutive active day run.
     StreakDays,
+    /// Issues opened (browser extension).
+    IssuesOpened,
+    /// Repositories created (browser extension).
+    RepositoriesCreated,
+    /// Stars given (browser extension).
+    StarsGiven,
+    /// Valid commits on the event's local day.
+    DailyCommits,
+    /// Distinct local days with at least one valid commit.
+    ActiveDays,
+    /// Distinct repositories with at least one valid commit.
+    Repositories,
+}
+
+impl UserMetric {
+    /// Every metric, in the order the editor lists them.
+    pub const ALL: [UserMetric; 10] = [
+        UserMetric::Commits,
+        UserMetric::DailyCommits,
+        UserMetric::StreakDays,
+        UserMetric::ActiveDays,
+        UserMetric::Repositories,
+        UserMetric::PullRequestsMerged,
+        UserMetric::Releases,
+        UserMetric::IssuesOpened,
+        UserMetric::RepositoriesCreated,
+        UserMetric::StarsGiven,
+    ];
+
+    /// Whether the metric is observed by the browser extension rather than by Git.
+    pub fn needs_browser(self) -> bool {
+        matches!(
+            self,
+            UserMetric::PullRequestsMerged
+                | UserMetric::Releases
+                | UserMetric::IssuesOpened
+                | UserMetric::RepositoriesCreated
+                | UserMetric::StarsGiven
+        )
+    }
 }
 
 /// A leaf comparison.
@@ -157,6 +197,18 @@ pub struct UserStatistics {
     pub releases: u32,
     /// Longest streak in days.
     pub streak_days: u32,
+    /// Issues opened.
+    pub issues_opened: u32,
+    /// Repositories created.
+    pub repositories_created: u32,
+    /// Stars given.
+    pub stars_given: u32,
+    /// Valid commits on the event's local day.
+    pub daily_commits: u32,
+    /// Distinct active local days.
+    pub active_days: u32,
+    /// Distinct repositories with commits.
+    pub repositories: u32,
 }
 
 impl UserStatistics {
@@ -167,6 +219,39 @@ impl UserStatistics {
             UserMetric::PullRequestsMerged => self.pull_requests_merged,
             UserMetric::Releases => self.releases,
             UserMetric::StreakDays => self.streak_days,
+            UserMetric::IssuesOpened => self.issues_opened,
+            UserMetric::RepositoriesCreated => self.repositories_created,
+            UserMetric::StarsGiven => self.stars_given,
+            UserMetric::DailyCommits => self.daily_commits,
+            UserMetric::ActiveDays => self.active_days,
+            UserMetric::Repositories => self.repositories,
+        }
+    }
+}
+
+impl RuleExpr {
+    /// Every metric the rule reads, without duplicates.
+    ///
+    /// The storage adapter computes only these: a scoped rule about commits should not
+    /// pay for a walk over every active day.
+    pub fn metrics(&self) -> Vec<UserMetric> {
+        let mut out = Vec::new();
+        self.collect_metrics(&mut out);
+        out
+    }
+
+    fn collect_metrics(&self, out: &mut Vec<UserMetric>) {
+        match self {
+            RuleExpr::Condition(cond) => {
+                if !out.contains(&cond.metric) {
+                    out.push(cond.metric);
+                }
+            }
+            RuleExpr::All { children } | RuleExpr::Any { children } => {
+                for child in children {
+                    child.collect_metrics(out);
+                }
+            }
         }
     }
 }
@@ -489,6 +574,48 @@ mod tests {
         let json = serde_json::to_string(&rule).expect("serialise");
         let back: RuleExpr = serde_json::from_str(&json).expect("deserialise");
         assert_eq!(rule, back);
+    }
+
+    #[test]
+    fn every_metric_reads_its_own_field() {
+        let stats = UserStatistics {
+            commits: 1,
+            pull_requests_merged: 2,
+            releases: 3,
+            streak_days: 4,
+            issues_opened: 5,
+            repositories_created: 6,
+            stars_given: 7,
+            daily_commits: 8,
+            active_days: 9,
+            repositories: 10,
+        };
+        let mut seen: Vec<u32> = UserMetric::ALL.iter().map(|m| stats.value(*m)).collect();
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            (1..=10).collect::<Vec<u32>>(),
+            "no two metrics share a field"
+        );
+    }
+
+    #[test]
+    fn a_rule_lists_each_metric_it_reads_once() {
+        let rule = RuleExpr::Any {
+            children: vec![
+                cond(UserMetric::Commits, 1),
+                RuleExpr::All {
+                    children: vec![
+                        cond(UserMetric::Commits, 2),
+                        cond(UserMetric::ActiveDays, 3),
+                    ],
+                },
+            ],
+        };
+        assert_eq!(
+            rule.metrics(),
+            vec![UserMetric::Commits, UserMetric::ActiveDays]
+        );
     }
 
     #[test]

@@ -10,6 +10,23 @@ import {
 } from "../ipc";
 import { dateTime } from "../format";
 import { t, tf } from "../i18n";
+import {
+  achievementDescription,
+  achievementName,
+  rarityName,
+  unlockSourceName,
+} from "../achievement-text";
+
+/** Built-ins are translated by id; a user's own text is shown as they wrote it. */
+function nameOf(item: { id: string; name: string; source?: string }): string {
+  return item.source === "user" ? item.name : achievementName(item.id, item.name);
+}
+
+function descriptionOf(item: { id: string; description: string; source?: string }): string {
+  return item.source === "user"
+    ? item.description
+    : achievementDescription(item.id, item.description);
+}
 
 // The new marker must cover realtime, delayed, backfill and silent unlocks
 // (spec 34.2), so it keys off viewed_at rather than off how the unlock arrived.
@@ -65,26 +82,64 @@ export default function Gallery() {
 
       <h3>{t("Permanent achievements")}</h3>
       <ul className="grid">
-        {items.map((item) => (
-          <li key={item.id} className={item.unlocked ? "card unlocked" : "card"}>
-            <div className="row spread">
-              <strong>
-                {item.unlocked || !item.hidden ? item.name : t("Hidden")}
-              </strong>
-              {item.unlocked && !item.viewed ? (
-                <span className="badge">{t("new")}</span>
+        {items.map((item) => {
+          const revealed = item.unlocked || !item.hidden;
+          return (
+            <li
+              key={item.id}
+              className={(item.unlocked ? "card unlocked" : "card") + " rarity-" + item.rarity}
+              data-testid={"achievement-" + item.id}
+            >
+              <div className="row spread">
+                <strong>{revealed ? nameOf(item) : t("Hidden")}</strong>
+                <span>
+                  {item.source === "user" ? <span className="badge">{t("yours")}</span> : null}
+                  {item.unlocked && !item.viewed ? (
+                    <span className="badge">{t("new")}</span>
+                  ) : null}
+                </span>
+              </div>
+              <p className="muted">{revealed ? descriptionOf(item) : t("Unlock to reveal")}</p>
+              {!item.unlocked && item.progress ? (
+                <div
+                  className="progress"
+                  title={item.progress[0] + " / " + item.progress[1]}
+                  aria-label={tf("{current} of {target}", {
+                    current: item.progress[0],
+                    target: item.progress[1],
+                  })}
+                >
+                  <div
+                    className="progress-fill"
+                    style={{
+                      width:
+                        Math.min(100, (100 * item.progress[0]) / Math.max(1, item.progress[1])) +
+                        "%",
+                    }}
+                  />
+                </div>
               ) : null}
-            </div>
-            <p className="muted">
-              {item.unlocked || !item.hidden ? item.description : t("Unlock to reveal")}
-            </p>
-            <p className="tiny">
-              {item.unlocked
-                ? item.rarity + " · " + item.unlockSource + " · " + dateTime(item.unlockedAt)
-                : item.rarity + " · " + t("locked")}
-            </p>
-          </li>
-        ))}
+              <p className="tiny">
+                {item.unlocked
+                  ? rarityName(item.rarity) +
+                    " · " +
+                    unlockSourceName(item.unlockSource) +
+                    " · " +
+                    dateTime(item.unlockedAt)
+                  : rarityName(item.rarity) +
+                    " · " +
+                    (item.progress
+                      ? tf("{current} of {target}", {
+                          current: item.progress[0],
+                          target: item.progress[1],
+                        })
+                      : item.needsBrowser
+                        ? t("needs extension")
+                        : t("locked"))}
+              </p>
+            </li>
+          );
+        })}
       </ul>
 
       <h3>{t("Repeatable achievements")}</h3>
@@ -92,10 +147,10 @@ export default function Gallery() {
         {repeatables.map((item) => (
           <li key={"repeatable:" + item.id} className="card unlocked">
             <div className="row spread">
-              <strong>{item.name}</strong>
-              <span className="badge">{item.rarity}</span>
+              <strong>{achievementName(item.id, item.name)}</strong>
+              <span className="badge">{rarityName(item.rarity)}</span>
             </div>
-            <p className="muted">{item.description}</p>
+            <p className="muted">{achievementDescription(item.id, item.description)}</p>
             <p className="tiny">
               {item.triggerCount > 0
                 ? tf("Completed {n} times", { n: item.triggerCount })
@@ -121,7 +176,7 @@ export default function Gallery() {
       <h3>{t("Daily rank")}</h3>
       <div className="card unlocked">
         <div className="row spread">
-          <strong>{daily.rank ? daily.rank : t("No rank yet")}</strong>
+          <strong>{daily.rank ? rarityName(daily.rank) : t("No rank yet")}</strong>
           <span className="tiny">{daily.localDate}</span>
         </div>
         <p className="muted">
@@ -130,7 +185,7 @@ export default function Gallery() {
         {daily.nextRank && daily.nextThreshold !== null ? (
           <p className="tiny">
             {tf("Next: {rank} at {n}", {
-              rank: daily.nextRank,
+              rank: rarityName(daily.nextRank),
               n: daily.nextThreshold,
             })}
           </p>

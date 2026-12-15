@@ -133,6 +133,108 @@ pub fn local_date_at(unix_millis: i64, iana_name: &str, boundary: DayBoundary) -
     ))
 }
 
+/// Minutes since local midnight for an instant, in a named zone.
+///
+/// Used only by the time-of-day achievements ("Night Owl", "Early Bird"). The day
+/// boundary is deliberately NOT applied: "between midnight and five" is about the
+/// clock on the wall, not about which statistics day the commit belongs to.
+pub fn local_minute_of_day(unix_millis: i64, iana_name: &str) -> Option<u16> {
+    let tz = jiff::tz::TimeZone::get(iana_name.trim()).ok()?;
+    let zoned = jiff::Timestamp::from_millisecond(unix_millis)
+        .ok()?
+        .to_zoned(tz);
+    let minutes = i32::from(zoned.hour()) * 60 + i32::from(zoned.minute());
+    u16::try_from(minutes).ok()
+}
+
+/// A frozen `local_date` (`YYYY-MM-DD`) parsed into a calendar date.
+///
+/// Streaks are runs of consecutive `local_date`s (spec 12: they are deduplicated by
+/// `local_date`, never recomputed from instants), so the only arithmetic needed is
+/// on these strings. Parsing through jiff keeps leap years out of hand-written code.
+fn civil_date(local_date: &str) -> Option<jiff::civil::Date> {
+    local_date.trim().parse::<jiff::civil::Date>().ok()
+}
+
+/// Day number of a `local_date`: days since 1970-01-01.
+///
+/// Two dates are consecutive exactly when their day numbers differ by one, which is
+/// the whole of what a streak needs.
+pub fn day_number(local_date: &str) -> Option<i64> {
+    let date = civil_date(local_date)?;
+    let epoch = jiff::civil::date(1970, 1, 1);
+    let span = date.since(epoch).ok()?;
+    Some(i64::from(span.get_days()))
+}
+
+/// The calendar facts of a `local_date` that the date-based achievements read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalendarDay {
+    /// ISO weekday: 1 = Monday ... 7 = Sunday.
+    pub weekday: u8,
+    /// Month, 1-12.
+    pub month: u8,
+    /// Day of month, 1-31.
+    pub day: u8,
+}
+
+/// Weekday, month and day of a `local_date`.
+pub fn calendar_day(local_date: &str) -> Option<CalendarDay> {
+    let date = civil_date(local_date)?;
+    let weekday = u8::try_from(date.weekday().to_monday_one_offset()).ok()?;
+    Some(CalendarDay {
+        weekday,
+        month: u8::try_from(date.month()).ok()?,
+        day: u8::try_from(date.day()).ok()?,
+    })
+}
+
+/// Length of the longest run of consecutive days in a set of day numbers.
+///
+/// The input may be unsorted and may contain duplicates; both happen when several
+/// repositories report the same day.
+pub fn longest_run(days: &[i64]) -> u32 {
+    let mut sorted: Vec<i64> = days.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut best = 0u32;
+    let mut current = 0u32;
+    let mut previous: Option<i64> = None;
+    for day in sorted {
+        current = match previous {
+            Some(p) if day == p + 1 => current.saturating_add(1),
+            _ => 1,
+        };
+        best = best.max(current);
+        previous = Some(day);
+    }
+    best
+}
+
+/// Length of the run of consecutive days that contains `day`, given the active days
+/// strictly before it (any order) and strictly after it (any order).
+///
+/// `day` itself is counted as active: the caller asks this exactly when a commit has
+/// just made that day active. Out-of-order arrival (a delayed Spool record, an
+/// imported commit) is why both sides are needed: a late Tuesday can join Monday's
+/// run to Wednesday's.
+pub fn run_through(day: i64, before: &[i64], after: &[i64]) -> u32 {
+    let before: std::collections::BTreeSet<i64> = before.iter().copied().collect();
+    let after: std::collections::BTreeSet<i64> = after.iter().copied().collect();
+    let mut length = 1u32;
+    let mut cursor = day - 1;
+    while before.contains(&cursor) {
+        length = length.saturating_add(1);
+        cursor -= 1;
+    }
+    let mut cursor = day + 1;
+    while after.contains(&cursor) {
+        length = length.saturating_add(1);
+        cursor += 1;
+    }
+    length
+}
+
 /// Identifies the timezone data this build uses.
 ///
 /// jiff 0.2 does not expose the TZDB revision through a stable API, so we report
@@ -305,5 +407,49 @@ mod tests {
     fn tzdb_version_is_reported() {
         let v = tzdb_version();
         assert!(!v.is_empty());
+    }
+
+    #[test]
+    fn day_numbers_make_consecutive_dates_differ_by_one() {
+        assert_eq!(day_number("1970-01-01"), Some(0));
+        let a = day_number("2024-02-28").unwrap();
+        let b = day_number("2024-02-29").unwrap();
+        let c = day_number("2024-03-01").unwrap();
+        assert_eq!((b - a, c - b), (1, 1), "leap day is a real day");
+        assert_eq!(day_number("not-a-date"), None);
+    }
+
+    #[test]
+    fn calendar_day_reports_iso_weekday() {
+        // 2026-11-16 is a Monday; 2026-11-22 a Sunday.
+        assert_eq!(calendar_day("2026-11-16").map(|d| d.weekday), Some(1));
+        let sunday = calendar_day("2026-11-22").unwrap();
+        assert_eq!((sunday.weekday, sunday.month, sunday.day), (7, 11, 22));
+    }
+
+    #[test]
+    fn local_minute_ignores_the_day_boundary() {
+        // 2025-11-16T18:30:00Z is 02:30 in Taipei (UTC+8).
+        let ms = jiff::Timestamp::from_second(1_763_317_800)
+            .unwrap()
+            .as_millisecond();
+        assert_eq!(local_minute_of_day(ms, "Asia/Taipei"), Some(2 * 60 + 30));
+        assert_eq!(local_minute_of_day(ms, "Not/AZone"), None);
+    }
+
+    #[test]
+    fn longest_run_handles_gaps_duplicates_and_order() {
+        assert_eq!(longest_run(&[]), 0);
+        assert_eq!(longest_run(&[5]), 1);
+        assert_eq!(longest_run(&[3, 1, 2, 2, 7, 8]), 3);
+        assert_eq!(longest_run(&[10, 12, 14]), 1);
+    }
+
+    #[test]
+    fn a_late_day_joins_the_runs_on_both_sides() {
+        // Monday and Wednesday were already active; Tuesday arrives late.
+        assert_eq!(run_through(2, &[1], &[3, 4]), 4);
+        assert_eq!(run_through(2, &[], &[]), 1);
+        assert_eq!(run_through(5, &[1, 2, 4], &[7]), 2);
     }
 }

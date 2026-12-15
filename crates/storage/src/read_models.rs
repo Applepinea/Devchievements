@@ -227,10 +227,12 @@ pub async fn mark_viewed(pool: &SqlitePool, ids: &[String], now_ms: i64) -> Stor
 
 /// Recent activity, newest first.
 pub async fn activity(pool: &SqlitePool, limit: i64) -> StorageResult<Vec<ActivityDay>> {
+    // The global day table, not a SUM over per-repository rows: those rows once
+    // carried the user's day total (fixed in schema 6), and MAX() over rank NAMES
+    // ordered them alphabetically, so "uncommon" outranked "rare".
     let rows = sqlx::query(
-        "SELECT local_date, SUM(commit_count) AS commits, MAX(daily_rank) AS rank
-         FROM daily_projection
-         GROUP BY local_date
+        "SELECT local_date, commit_count AS commits, daily_rank AS rank
+         FROM daily_global_projection
          ORDER BY local_date DESC
          LIMIT ?",
     )

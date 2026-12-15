@@ -23,10 +23,14 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod delivery;
+pub mod snapshot;
 pub mod spool_consumer;
 
 pub use delivery::{presentation_for, DeliverySink, DisplayOutcome, OutboxError, OutboxProcessor};
-pub use spool_consumer::{serve_ipc_blocking, Companion, CompanionConfig, DrainReport};
+pub use spool_consumer::{
+    effective_timezone, serve_ipc_blocking, system_timezone, thresholds_from_minimums, Companion,
+    CompanionConfig, DrainReport,
+};
 
 /// Crate version.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");

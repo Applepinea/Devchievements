@@ -15,6 +15,7 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod backfill;
 pub mod backup;
 pub mod diagnostics;
 pub mod history_import;
@@ -26,6 +27,8 @@ pub mod projections;
 pub mod read_models;
 pub mod refusals;
 pub mod schema;
+pub mod streaks;
+pub mod user_rules;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;

@@ -79,6 +79,8 @@ macro_rules! app_commands {
             commands::list_builtin_achievements,
             commands::list_user_achievements,
             commands::add_achievement,
+            commands::update_achievement,
+            commands::list_repository_choices,
             commands::remove_achievement,
         ]
     };
@@ -281,9 +283,26 @@ impl DeliverySink for DesktopSink {
 
                 // Spec 16.6: the leading item's sound plays, exactly one per event.
                 let prefs = settings::Settings::load(&settings_path());
-                let overrides = devchievements_sound::SoundOverrides {
+                let mut overrides = devchievements_sound::SoundOverrides {
                     slots: prefs.sound_overrides.clone(),
                 };
+                // Spec 22: a user achievement may carry its own sound. It fills the
+                // achievement-specific slot unless the user set that slot explicitly,
+                // so the Sound Manager stays the place with the last word.
+                for rule in &prefs.user_achievements {
+                    if let Some(sound) = &rule.sound {
+                        overrides
+                            .slots
+                            .entry(format!("achievement:{}", rule.id))
+                            .or_insert_with(|| sound.clone());
+                    }
+                }
+                let user_image = prefs
+                    .user_achievements
+                    .iter()
+                    .find(|r| r.id == popup.primary_id)
+                    .and_then(|r| r.image.as_deref())
+                    .and_then(popup::asset_image_url);
                 // Held to the end of this arm: the sound is in flight while it lives, so the
                 // next presentation waits for it, but the popup below is still opened the
                 // moment the sound STARTS rather than a second later.
@@ -350,7 +369,13 @@ impl DeliverySink for DesktopSink {
 
                     // Filled from the saved style inside popup::show, so a caller cannot get it wrong.
                     style: Default::default(),
-                    icon_url: popup::icon_for(&popup.primary_id),
+                    icon_url: popup::icon_for(&popup.primary_id).or(user_image),
+                    id: popup.primary_id.clone(),
+                    other_ids: popup.other_ids.clone(),
+                    rarity_key: popup.rarity.as_str().to_string(),
+                    localize: !matches!(mode, devchievements_privacy::PrivacyMode::Privacy),
+                    kind: "achievement".to_string(),
+                    count: 0,
                 };
                 let app = self.app.clone();
                 // Window creation has to happen on the main thread on Windows.
@@ -403,6 +428,43 @@ impl DeliverySink for DesktopSink {
                 // has, so the summary lands there instead of vanishing into the log.
                 if let Some(tray) = self.app.tray_by_id("main") {
                     let _ = tray.set_tooltip(Some(summary.headline()));
+                }
+                // ADR-0020 "cost": a user may also ask for the summary as a small
+                // window. Still no sound -- it reports the past, it does not celebrate
+                // it -- and still nothing when notifications are switched off.
+                let prefs = settings::Settings::load(&settings_path());
+                if prefs.digest.window && prefs.notifications {
+                    let count = SHOWN.fetch_add(1, Ordering::Relaxed) + 1;
+                    let privacy = matches!(
+                        current_privacy_mode(),
+                        devchievements_privacy::PrivacyMode::Privacy
+                    );
+                    let payload = popup::PopupPayload {
+                        title: summary.headline(),
+                        body: if privacy {
+                            String::new()
+                        } else {
+                            summary.unlocks.join(", ")
+                        },
+                        rarity: "Common".to_string(),
+                        others: Vec::new(),
+                        style: Default::default(),
+                        icon_url: None,
+                        id: "digest".to_string(),
+                        other_ids: Vec::new(),
+                        rarity_key: "common".to_string(),
+                        localize: false,
+                        kind: "digest".to_string(),
+                        count: u32::try_from(summary.unlock_count()).unwrap_or(u32::MAX),
+                    };
+                    let app = self.app.clone();
+                    let _ = app.clone().run_on_main_thread(move || {
+                        match popup::show(&app, &payload, count) {
+                            Ok(()) => println!("DIGEST window shown seq={count}"),
+                            Err(e) => println!("DIGEST window FAILED seq={count} error={e}"),
+                        }
+                    });
+                    return DisplayOutcome::Shown;
                 }
                 SHOWN.fetch_add(1, Ordering::Relaxed);
             }
@@ -521,10 +583,14 @@ impl devchievements_core::IdGenerator for PlainIds {
 }
 
 #[derive(Debug)]
-pub(crate) struct StaticConfig;
+pub(crate) struct StaticConfig(pub(crate) devchievements_daily_rank::DailyRankThresholds);
 impl devchievements_core::ConfigurationProvider for StaticConfig {
     fn config_version(&self) -> u64 {
         1
+    }
+    // The user's table (spec 14.2), so an imported day is ranked the way a live one is.
+    fn daily_rank_thresholds(&self) -> devchievements_daily_rank::DailyRankThresholds {
+        self.0.clone()
     }
 }
 
@@ -718,9 +784,15 @@ fn spawn_drain_loop(app: tauri::AppHandle) {
                 }
             }
 
+            // Spec 12: the user's zone, or the system's -- never a constant. It is
+            // re-applied before every drain below, so a change in settings takes
+            // effect on the next commit.
+            let initial = settings::Settings::load(&settings_path());
+            let timezone = initial.effective_timezone();
+            println!("TIMEZONE {timezone}");
             let companion = Companion::new(
                 pool.clone(),
-                CompanionConfig::new(data_dir.join("spool"), "Asia/Taipei"),
+                CompanionConfig::new(data_dir.join("spool"), timezone),
             );
             // Spec 22: the user's own achievement rules live in the settings
             // document, so they are read fresh before every drain rather than once
@@ -738,9 +810,29 @@ fn spawn_drain_loop(app: tauri::AppHandle) {
             // saved mapping that only applies after a restart is a mapping the user
             // believes is already working. Reported exactly that way: the mapping was
             // saved, the PR page was reopened, and the record was still refused.
+            // ADR-0025: the browser extension shows a summary the companion writes.
+            // It is rewritten when something it reports could have changed: after an
+            // ingest, and when the user's own rules change.
+            let mut snapshot_rules: Option<String> = None;
             loop {
                 let stored = settings::Settings::load(&settings_path());
                 identity = stored.to_identity();
+                let rules_now =
+                    serde_json::to_string(&stored.user_achievements).unwrap_or_default();
+                let mut refresh_snapshot = snapshot_rules.as_deref() != Some(rules_now.as_str());
+                let rules_for_snapshot = stored.user_achievements.clone();
+                companion.apply_preferences(
+                    stored.effective_timezone(),
+                    stored.day_start_minutes,
+                    stored
+                        .daily_rank_thresholds
+                        .as_deref()
+                        .and_then(devchievements_companion_core::thresholds_from_minimums),
+                );
+                companion.set_freshness(devchievements_notifications::FreshnessBands::clamped(
+                    stored.digest.fresh_minutes,
+                    stored.digest.digest_hours,
+                ));
                 companion.replace_user_rules(stored.user_achievements);
                 match companion.drain_once(&identity).await {
                     Ok(report) if report.refused > 0 => {
@@ -752,10 +844,25 @@ fn spawn_drain_loop(app: tauri::AppHandle) {
                     }
                     Ok(report) if report.ingested > 0 => {
                         println!("INGESTED {}", report.ingested);
+                        refresh_snapshot = true;
                     }
                     _ => {}
                 }
                 let _ = processor.deliver_pending(&mut sink, 3).await;
+                if refresh_snapshot {
+                    match devchievements_companion_core::snapshot::write(
+                        companion.pool(),
+                        &data_dir,
+                        &rules_for_snapshot,
+                        now_millis(),
+                    )
+                    .await
+                    {
+                        Ok(_) => snapshot_rules = Some(rules_now),
+                        // Not fatal: the popup says the summary is missing or old.
+                        Err(e) => println!("SNAPSHOT failed: {e}"),
+                    }
+                }
 
                 // 50 ms, measured rather than assumed: at 100 ms the end-to-end p95
                 // rose from 277 ms to 437 ms, which is 87% of the 500 ms budget on a
@@ -853,6 +960,19 @@ struct SettingsView {
     start_with_windows: bool,
     /// UI language: `system`, `en` or `zh-CN`.
     language: String,
+    /// The zone new events are actually dated in (spec 12): the chosen one, or the
+    /// system's. Read-only; shown so "which day did that count for?" has an answer.
+    #[serde(default)]
+    effective_timezone: String,
+    /// Day boundary in minutes after local midnight (spec 12).
+    #[serde(default)]
+    day_start_minutes: u16,
+    /// Minimums for Uncommon, Rare, Epic and Legendary (spec 14.2); none = official.
+    #[serde(default)]
+    daily_rank_thresholds: Option<Vec<u32>>,
+    /// How late arrivals are presented (spec 16.3).
+    #[serde(default)]
+    digest: devchievements_config::DigestPreferences,
     /// What had to be dropped when the settings file was read, if anything.
     ///
     /// Without this the page silently shows defaults for fields the user did write,
@@ -886,6 +1006,7 @@ struct StatusView {
 fn get_settings() -> SettingsView {
     let (stored, report) = settings::Settings::load_with_report(&settings_path());
     let data_dir = default_data_dir();
+    let effective_timezone = stored.effective_timezone();
     SettingsView {
         emails: stored.emails,
         privacy: stored.privacy.as_str().to_string(),
@@ -895,6 +1016,10 @@ fn get_settings() -> SettingsView {
         start_hidden: stored.start_hidden,
         start_with_windows: stored.start_with_windows,
         language: stored.language.clone(),
+        effective_timezone,
+        day_start_minutes: stored.day_start_minutes,
+        daily_rank_thresholds: stored.daily_rank_thresholds.clone(),
+        digest: stored.digest,
         notifications: stored.notifications,
         volume: stored.volume,
         muted: stored.muted,
@@ -940,7 +1065,47 @@ fn save_settings(settings: SettingsView) -> Result<(), String> {
         "privacy" => settings::PrivacyMode::Privacy,
         _ => settings::PrivacyMode::Normal,
     };
-    stored.timezone = settings.timezone.filter(|t| !t.trim().is_empty());
+    // A zone the bundled database does not know would date every new event in some
+    // fallback without saying so; refusing it here keeps the page honest (spec 12).
+    let timezone = settings
+        .timezone
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    if let Some(zone) = &timezone {
+        use devchievements_core::TimezoneProvider;
+        if devchievements_core::BundledTimezoneProvider::new()
+            .canonicalize(zone)
+            .is_none()
+        {
+            return Err(format!("`{zone}` is not an IANA time zone"));
+        }
+    }
+    stored.timezone = timezone;
+    // Spec 12: the boundary may move up to noon. A change applies to new events only;
+    // existing ones keep the date they were frozen with.
+    if settings.day_start_minutes > devchievements_core::timezone::MAX_DAY_START_MINUTES {
+        return Err("the day may start at noon at the latest".to_string());
+    }
+    stored.day_start_minutes = settings.day_start_minutes;
+    // Spec 14.2: a table that does not climb is refused rather than reordered.
+    stored.daily_rank_thresholds = match settings.daily_rank_thresholds {
+        Some(minimums) => {
+            if devchievements_companion_core::thresholds_from_minimums(&minimums).is_none() {
+                return Err("each rank must need more commits than the one below it".to_string());
+            }
+            Some(minimums)
+        }
+        None => None,
+    };
+    let bands = devchievements_notifications::FreshnessBands::clamped(
+        settings.digest.fresh_minutes,
+        settings.digest.digest_hours,
+    );
+    stored.digest = devchievements_config::DigestPreferences {
+        fresh_minutes: bands.full_minutes,
+        digest_hours: bands.digest_hours,
+        window: settings.digest.window,
+    };
     // Rebuilt from scratch so removing a row in the UI actually removes it.
     stored.github_logins = settings
         .github_logins
@@ -1562,7 +1727,7 @@ fn main() {
             let clock = FixedClock;
             let tz = devchievements_core::BundledTimezoneProvider::new();
             let mut ids = PlainIds::default();
-            let cfg = StaticConfig;
+            let cfg = StaticConfig(stored.rank_table());
             let ctx = devchievements_core::InjectedContext {
                 clock: &clock,
                 timezone: &tz,
@@ -1570,10 +1735,12 @@ fn main() {
                 config: &cfg,
             };
 
+            // Spec 12: the same zone and boundary the live path freezes into
+            // `local_date`, or an imported Tuesday and a live Tuesday disagree.
             let options = devchievements_storage::history_scan::ImportOptions {
                 batch_size: 200,
-                timezone: stored.timezone.clone().unwrap_or_else(|| "UTC".to_string()),
-                day_start_minutes: 0,
+                timezone: stored.effective_timezone(),
+                day_start_minutes: stored.day_start_minutes,
             };
             let cancel = AtomicBool::new(false);
 
@@ -2242,6 +2409,12 @@ fn main() {
             // Any imported achievement icon shows here too, so the demo is a real
             // check of the icon path rather than of a hardcoded placeholder.
             icon_url: popup::icon_for("preview"),
+            id: "preview".to_string(),
+            other_ids: vec![],
+            rarity_key: "uncommon".to_string(),
+            localize: false,
+            kind: "achievement".to_string(),
+            count: 0,
         };
         let result = tauri::Builder::default()
             .plugin(tauri_plugin_dialog::init())

@@ -554,6 +554,12 @@ async fn a_user_rule_unlocks_at_its_threshold_and_only_once() {
             at_least: 3,
         }),
         version: 1,
+        rarity: devchievements_core::achievements::Rarity::Common,
+        hidden: false,
+        repeatable: false,
+        sound: None,
+        image: None,
+        scope: Default::default(),
     };
     let rules = [rule];
 
@@ -1246,7 +1252,7 @@ async fn upgrading_v4_to_v5_keeps_the_permanent_unlocks_and_adds_the_trigger_tab
         ingest::recorded_schema_version(&pool)
             .await
             .expect("version"),
-        Some(5)
+        Some(crate::schema::SCHEMA_VERSION)
     );
     let unlocked = projections::unlocked_achievement_ids(&pool)
         .await
@@ -1718,4 +1724,473 @@ async fn a_projection_read_failure_refuses_the_event_instead_of_guessing() {
             .expect("count"),
         1
     );
+}
+
+// ------------------------------------------------------------------ T2 / ADR-0023
+
+/// Milliseconds at local noon in Taipei on a `YYYY-MM-DD`, so the moment is unambiguous.
+fn taipei_noon(local_date: &str) -> i64 {
+    let date: jiff::civil::Date = local_date.parse().expect("date");
+    date.at(12, 0, 0, 0)
+        .to_zoned(jiff::tz::TimeZone::get("Asia/Taipei").expect("zone"))
+        .expect("zoned")
+        .timestamp()
+        .as_millisecond()
+}
+
+fn dated_commit(repository_id: &str, n: usize, local_date: &str) -> Event {
+    let sha = format!("{n:040x}");
+    let mut event = commit_event_in(repository_id, &sha, local_date);
+    event.occurred_at = taipei_noon(local_date);
+    event.observed_at = event.occurred_at;
+    event.received_at = event.occurred_at;
+    event
+}
+
+async fn unlocked(pool: &SqlitePool) -> Vec<String> {
+    let mut ids = projections::unlocked_achievement_ids(pool)
+        .await
+        .expect("ids");
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn a_repository_day_row_counts_only_that_repository() {
+    // Measured before the fix: after 3 commits in A and 2 in B on one day, B's day row
+    // said 5 (the user's day total) and the Activity page showed 3 + 5 + 6 = 14.
+    let pool = temp_pool("repo-day-rows").await;
+    let mut fx = fixture();
+    let identity = configured_identity();
+    let facts = ingest::commit_facts(1, false);
+    let mut n = 0;
+    for (repository, commits) in [("github:o/a", 3usize), ("github:o/b", 2), ("github:o/c", 1)] {
+        for _ in 0..commits {
+            n += 1;
+            let event = dated_commit(repository, n, "2026-11-16");
+            let ctx = fx.ctx();
+            ingest::ingest_commit(&pool, &event, &facts, 0, &identity, &ctx)
+                .await
+                .expect("ingest");
+        }
+    }
+    for (repository, expected) in [("github:o/a", 3), ("github:o/b", 2), ("github:o/c", 1)] {
+        let row = projections::daily_projection(&pool, repository, "2026-11-16")
+            .await
+            .expect("row")
+            .expect("exists");
+        assert_eq!(row.commit_count, expected, "{repository}");
+    }
+    let activity = crate::read_models::activity(&pool, 10)
+        .await
+        .expect("activity");
+    assert_eq!(activity.len(), 1);
+    assert_eq!(activity[0].commits, 6, "one six-commit day, not 14");
+    assert_eq!(activity[0].rank.as_deref(), Some("rare"));
+}
+
+#[tokio::test]
+async fn seven_consecutive_days_unlock_one_week_in_real_time() {
+    // T2: `streak_7` was unreachable because the snapshot always said zero.
+    let pool = temp_pool("streak-7").await;
+    let mut fx = fixture();
+    let identity = configured_identity();
+    let facts = ingest::commit_facts(1, false);
+    let mut last = None;
+    for day in 10..=16 {
+        let date = format!("2026-11-{day:02}");
+        let event = dated_commit("github:o/r", day, &date);
+        let ctx = fx.ctx();
+        last = Some(
+            ingest::ingest_commit(&pool, &event, &facts, 0, &identity, &ctx)
+                .await
+                .expect("ingest"),
+        );
+    }
+    let ids = unlocked(&pool).await;
+    assert!(ids.contains(&"streak_3".to_string()), "{ids:?}");
+    assert!(ids.contains(&"streak_7".to_string()), "{ids:?}");
+    assert_eq!(
+        crate::streaks::longest_streak(&pool).await.expect("streak"),
+        7
+    );
+    match last {
+        Some(IngestOutcome::Ingested {
+            queued_notifications,
+        }) => assert!(
+            queued_notifications
+                .iter()
+                .any(|id| id.starts_with("ach:streak_7:")),
+            "the seventh day is celebrated: {queued_notifications:?}"
+        ),
+        other => panic!("expected a celebration, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_day_that_arrives_late_joins_the_runs_on_both_sides() {
+    // A Spool replay delivers Tuesday after Wednesday. The streak must be the same as
+    // if it had arrived in order.
+    let pool = temp_pool("streak-late").await;
+    let mut fx = fixture();
+    let identity = configured_identity();
+    let facts = ingest::commit_facts(1, false);
+    for (n, date) in [
+        (1, "2026-11-09"),
+        (2, "2026-11-11"),
+        (3, "2026-11-12"),
+        (4, "2026-11-10"),
+    ] {
+        let event = dated_commit("github:o/r", n, date);
+        let ctx = fx.ctx();
+        ingest::ingest_commit(&pool, &event, &facts, 0, &identity, &ctx)
+            .await
+            .expect("ingest");
+    }
+    assert_eq!(
+        crate::streaks::longest_streak(&pool).await.expect("streak"),
+        4
+    );
+    assert!(unlocked(&pool).await.contains(&"streak_3".to_string()));
+}
+
+#[tokio::test]
+async fn a_commit_at_two_in_the_morning_unlocks_night_owl() {
+    let pool = temp_pool("night-owl").await;
+    let mut fx = fixture();
+    let identity = configured_identity();
+    let facts = ingest::commit_facts(1, false);
+    let mut event = dated_commit("github:o/r", 1, "2026-11-16");
+    // 02:10 local on 2026-11-16 in Taipei.
+    event.occurred_at = taipei_noon("2026-11-16") - (9 * 60 + 50) * 60_000;
+    let ctx = fx.ctx();
+    ingest::ingest_commit(&pool, &event, &facts, 0, &identity, &ctx)
+        .await
+        .expect("ingest");
+    assert!(unlocked(&pool).await.contains(&"night_owl".to_string()));
+}
+
+#[tokio::test]
+async fn upgrading_judges_the_new_catalogue_silently_against_history() {
+    // ADR-0023: a user with a three-day run already has "Warming Up". It is recorded
+    // as a backfill and must not queue a "just unlocked" popup.
+    let pool = temp_pool("catalogue-backfill").await;
+    let mut fx = fixture();
+    let identity = configured_identity();
+    let facts = ingest::commit_facts(1, false);
+    for (n, date) in [(1, "2026-11-14"), (2, "2026-11-15"), (3, "2026-11-16")] {
+        let event = dated_commit("github:o/r", n, date);
+        let ctx = fx.ctx();
+        ingest::ingest_commit(&pool, &event, &facts, 0, &identity, &ctx)
+            .await
+            .expect("ingest");
+    }
+    // Pretend this history was written by the version-1 catalogue: the new
+    // achievements are not unlocked yet and no outbox row exists for them.
+    sqlx::raw_sql(
+        "DELETE FROM unlocked_achievements WHERE achievement_id IN ('streak_3', 'weekend_warrior');
+         DELETE FROM outbox;
+         UPDATE schema_meta SET value = '1' WHERE key = 'builtin_catalogue_version';",
+    )
+    .execute(&pool)
+    .await
+    .expect("rewind");
+
+    ingest::migrate(&pool).await.expect("migrate");
+
+    let ids = unlocked(&pool).await;
+    assert!(ids.contains(&"streak_3".to_string()), "{ids:?}");
+    // 2026-11-15 is a Sunday: the per-commit rule is judged on each stored commit.
+    assert!(ids.contains(&"weekend_warrior".to_string()), "{ids:?}");
+    let sources: Vec<(String,)> = sqlx::query_as(
+        "SELECT unlock_source FROM unlocked_achievements
+         WHERE achievement_id IN ('streak_3', 'weekend_warrior')",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("sources");
+    assert!(sources.iter().all(|(s,)| s == "backfill"), "{sources:?}");
+    assert!(
+        ingest::outbox_counts(&pool)
+            .await
+            .expect("outbox")
+            .is_empty(),
+        "a backfill queues nothing"
+    );
+
+    // Opening again does not judge again.
+    ingest::migrate(&pool).await.expect("migrate twice");
+    assert_eq!(unlocked(&pool).await, ids);
+}
+
+#[tokio::test]
+async fn an_opened_issue_is_counted_and_unlocks_bug_reporter() {
+    let pool = temp_pool("issue-opened").await;
+    let mut fx = fixture();
+    let identity = configured_identity();
+    let mut event = commit_event("0", 1_794_787_200_000, "2026-11-16");
+    event.event_id = EventId::new("browser-issue-1").expect("id");
+    event.event_type = EventType::IssueOpened;
+    event.source = EventSource::BrowserExtension;
+    event.source_confidence = SourceConfidence::BrowserConfirmed;
+    event.commit_sha = None;
+    event.external_id = Some("issue:1".to_string());
+    let ctx = fx.ctx();
+    let outcome = ingest::ingest_commit(
+        &pool,
+        &event,
+        &ingest::commit_facts(1, false),
+        0,
+        &identity,
+        &ctx,
+    )
+    .await
+    .expect("ingest");
+    assert!(
+        matches!(outcome, IngestOutcome::Ingested { .. }),
+        "{outcome:?}"
+    );
+    let totals = projections::browser_totals(&pool).await.expect("totals");
+    assert_eq!(totals.issue_opened_count, 1);
+    assert!(unlocked(&pool).await.contains(&"first_issue".to_string()));
+}
+
+// ------------------------------------------------------- spec 22 scope and repetition
+
+fn rule_from(json: &str) -> devchievements_core::achievements::definition::UserAchievement {
+    devchievements_core::achievements::definition::from_json(
+        json,
+        &[],
+        devchievements_core::achievements::builder::ComplexityLimits::default(),
+    )
+    .expect("valid rule")
+}
+
+async fn ingest_with(
+    pool: &SqlitePool,
+    fx: &mut Fixture,
+    event: &Event,
+    rules: &[devchievements_core::achievements::definition::UserAchievement],
+) -> IngestOutcome {
+    let identity = configured_identity();
+    let ctx = fx.ctx();
+    ingest::ingest_commit_with_rules(
+        pool,
+        event,
+        &ingest::commit_facts(1, false),
+        0,
+        &identity,
+        &ctx,
+        rules,
+    )
+    .await
+    .expect("ingest")
+}
+
+#[tokio::test]
+async fn a_repository_scoped_rule_counts_only_its_repositories() {
+    let pool = temp_pool("scope-repo").await;
+    let mut fx = fixture();
+    let rules = [rule_from(
+        r#"{"id":"two-in-a","name":"Two in A","description":"","rarity":"rare",
+            "rule":{"op":"condition","metric":"commits","at_least":2},
+            "scope":{"repositories":["github:o/a"]}}"#,
+    )];
+    ingest_with(
+        &pool,
+        &mut fx,
+        &dated_commit("github:o/a", 1, "2026-11-16"),
+        &rules,
+    )
+    .await;
+    for n in 2..5 {
+        ingest_with(
+            &pool,
+            &mut fx,
+            &dated_commit("github:o/b", n, "2026-11-16"),
+            &rules,
+        )
+        .await;
+    }
+    assert!(
+        !unlocked(&pool).await.contains(&"two-in-a".to_string()),
+        "B does not count"
+    );
+    let outcome = ingest_with(
+        &pool,
+        &mut fx,
+        &dated_commit("github:o/a", 9, "2026-11-16"),
+        &rules,
+    )
+    .await;
+    assert!(unlocked(&pool).await.contains(&"two-in-a".to_string()));
+    let IngestOutcome::Ingested {
+        queued_notifications,
+    } = outcome
+    else {
+        panic!("expected a celebration");
+    };
+    let id = queued_notifications
+        .iter()
+        .find(|id| id.starts_with("ach:two-in-a:"))
+        .expect("queued");
+    let payload: (String,) = sqlx::query_as("SELECT payload FROM outbox WHERE notification_id = ?")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("row");
+    let payload: serde_json::Value = serde_json::from_str(&payload.0).expect("json");
+    assert_eq!(payload["name"], "Two in A", "delivery needs the name");
+    assert_eq!(payload["rarity"], "rare");
+}
+
+#[tokio::test]
+async fn a_date_ranged_rule_ignores_days_outside_its_range() {
+    let pool = temp_pool("scope-dates").await;
+    let mut fx = fixture();
+    let rules = [rule_from(
+        r#"{"id":"december","name":"December","description":"",
+            "rule":{"op":"condition","metric":"active_days","at_least":2},
+            "scope":{"fromDate":"2026-12-01","toDate":"2026-12-31"}}"#,
+    )];
+    ingest_with(
+        &pool,
+        &mut fx,
+        &dated_commit("github:o/r", 1, "2026-11-30"),
+        &rules,
+    )
+    .await;
+    ingest_with(
+        &pool,
+        &mut fx,
+        &dated_commit("github:o/r", 2, "2026-12-01"),
+        &rules,
+    )
+    .await;
+    assert!(!unlocked(&pool).await.contains(&"december".to_string()));
+    ingest_with(
+        &pool,
+        &mut fx,
+        &dated_commit("github:o/r", 3, "2026-12-05"),
+        &rules,
+    )
+    .await;
+    assert!(unlocked(&pool).await.contains(&"december".to_string()));
+}
+
+#[tokio::test]
+async fn a_repeatable_rule_fires_once_per_day_it_becomes_true() {
+    let pool = temp_pool("repeatable-user").await;
+    let mut fx = fixture();
+    let rules = [rule_from(
+        r#"{"id":"busy-day","name":"Busy Day","description":"","repeatable":true,
+            "rule":{"op":"condition","metric":"daily_commits","at_least":2}}"#,
+    )];
+    let mut n = 0;
+    for date in ["2026-11-16", "2026-11-17"] {
+        for _ in 0..3 {
+            n += 1;
+            ingest_with(&pool, &mut fx, &dated_commit("github:o/r", n, date), &rules).await;
+        }
+    }
+    let triggers: Vec<(String,)> = sqlx::query_as(
+        "SELECT triggering_event_id FROM repeatable_achievement_events
+         WHERE achievement_id = 'busy-day' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("rows");
+    assert_eq!(
+        triggers.len(),
+        2,
+        "the second commit of each day, not the third"
+    );
+    assert!(
+        !unlocked(&pool).await.contains(&"busy-day".to_string()),
+        "a repeatable never takes a permanent slot"
+    );
+    let popups: Vec<(String,)> = sqlx::query_as(
+        "SELECT payload FROM outbox WHERE kind = 'achievement_triggered'
+         AND notification_id LIKE 'ach:busy-day:%'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("outbox");
+    assert_eq!(popups.len(), 2);
+    assert!(
+        popups.iter().all(|(p,)| p.contains("\"popup\":true")),
+        "{popups:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_rule_pairing_commits_with_merged_prs_is_judged_on_both_on_a_commit() {
+    // Before scoped statistics, a commit event judged user rules on a snapshot whose
+    // browser totals were zero, so this rule could only ever unlock on a PR event.
+    let pool = temp_pool("mixed-rule").await;
+    let mut fx = fixture();
+    let rules = [rule_from(
+        r#"{"id":"mixed","name":"Mixed","description":"",
+            "rule":{"op":"all","children":[
+                {"op":"condition","metric":"commits","at_least":2},
+                {"op":"condition","metric":"pull_requests_merged","at_least":1}]}}"#,
+    )];
+    ingest_with(
+        &pool,
+        &mut fx,
+        &dated_commit("github:o/r", 1, "2026-11-16"),
+        &rules,
+    )
+    .await;
+    let mut pr = commit_event("0", taipei_noon("2026-11-16"), "2026-11-16");
+    pr.event_id = EventId::new("browser-pr-1").expect("id");
+    pr.event_type = EventType::PullRequestMerged;
+    pr.source = EventSource::BrowserExtension;
+    pr.source_confidence = SourceConfidence::BrowserConfirmed;
+    pr.commit_sha = None;
+    pr.external_id = Some("pr:1".to_string());
+    ingest_with(&pool, &mut fx, &pr, &rules).await;
+    assert!(!unlocked(&pool).await.contains(&"mixed".to_string()));
+    ingest_with(
+        &pool,
+        &mut fx,
+        &dated_commit("github:o/r", 2, "2026-11-17"),
+        &rules,
+    )
+    .await;
+    assert!(unlocked(&pool).await.contains(&"mixed".to_string()));
+}
+
+#[tokio::test]
+async fn a_rule_saved_with_history_is_backfilled_silently() {
+    let pool = temp_pool("user-backfill").await;
+    let mut fx = fixture();
+    for (n, date) in [(1, "2026-11-14"), (2, "2026-11-15"), (3, "2026-11-16")] {
+        ingest_with(&pool, &mut fx, &dated_commit("github:o/r", n, date), &[]).await;
+    }
+    let rule = rule_from(
+        r#"{"id":"three-days","name":"Three days","description":"",
+            "rule":{"op":"condition","metric":"streak_days","at_least":3}}"#,
+    );
+    let outbox_before = ingest::outbox_counts(&pool).await.expect("outbox");
+    assert!(crate::user_rules::holds_on_history(&pool, &rule)
+        .await
+        .expect("judge"));
+    assert!(crate::user_rules::record_backfill_unlock(&pool, &rule, 5)
+        .await
+        .expect("record"));
+    assert!(unlocked(&pool).await.contains(&"three-days".to_string()));
+    assert_eq!(
+        ingest::outbox_counts(&pool).await.expect("outbox"),
+        outbox_before,
+        "a backfill queues nothing"
+    );
+    let narrow = rule_from(
+        r#"{"id":"three-in-dec","name":"Three in December","description":"",
+            "rule":{"op":"condition","metric":"streak_days","at_least":3},
+            "scope":{"fromDate":"2026-12-01"}}"#,
+    );
+    assert!(!crate::user_rules::holds_on_history(&pool, &narrow)
+        .await
+        .expect("judge"));
 }

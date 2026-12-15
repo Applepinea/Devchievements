@@ -52,6 +52,20 @@ pub struct PopupPayload {
     /// the filesystem, and a missing asset has to degrade to nothing rather than to
     /// a broken image.
     pub icon_url: Option<String>,
+    /// The leading item's id, so the page can name it in the user's language.
+    pub id: String,
+    /// The ids behind `others`, in order, for the same reason.
+    pub other_ids: Vec<String>,
+    /// The rarity as a stable lowercase key (`rare`), for localised text.
+    pub rarity_key: String,
+    /// Whether the page may replace the title with a localised name. False in privacy
+    /// mode, where the copy was deliberately made generic (spec 26.2).
+    pub localize: bool,
+    /// `achievement` for a celebration, `digest` for a "while you were away" summary.
+    pub kind: String,
+    /// For a digest: how many rewards it summarises, so the page can say so in the
+    /// user's language. Zero for a celebration.
+    pub count: u32,
 }
 
 /// The subset of the style the page needs to draw itself.
@@ -125,6 +139,33 @@ pub fn icon_for(achievement_id: &str) -> Option<String> {
         ));
     }
     None
+}
+
+/// The URL of a named file in the assets folder, if it is an image that exists.
+///
+/// Used for a user achievement's own image (spec 22). The name was validated as a
+/// plain file name when the rule was saved; it is checked again here because the
+/// settings file can be edited by hand.
+pub fn asset_image_url(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains(['/', '\\']) || name.contains("..") {
+        return None;
+    }
+    let ext = name
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "svg") {
+        return None;
+    }
+    let path = crate::default_data_dir().join("assets").join(name);
+    if !path.is_file() {
+        return None;
+    }
+    Some(format!(
+        "asset://localhost/{}",
+        path.to_string_lossy().replace('\\', "/")
+    ))
 }
 
 /// Show a popup for one presentation.

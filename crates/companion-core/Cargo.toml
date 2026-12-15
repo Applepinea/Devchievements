@@ -18,6 +18,9 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-async-s
 devchievements-git-hooks = { path = "../git-hooks" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Only to ask the operating system which IANA zone the user is in (spec 12: the local
+# zone is the default). The conversions themselves stay on the bundled TZDB.
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

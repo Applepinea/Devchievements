@@ -57,6 +57,15 @@ pub trait IdGenerator: fmt::Debug + Send + Sync {
 pub trait ConfigurationProvider: fmt::Debug + Send + Sync {
     /// Monotonic configuration version.
     fn config_version(&self) -> u64;
+
+    /// The daily-rank table the user chose (spec 14.2).
+    ///
+    /// Defaults to the official table so every existing provider keeps its meaning.
+    /// Only the daily rank reads this; built-in achievements are judged on fixed
+    /// numbers whatever it returns (spec 13.3).
+    fn daily_rank_thresholds(&self) -> crate::daily_rank::DailyRankThresholds {
+        crate::daily_rank::DailyRankThresholds::official()
+    }
 }
 
 /// Everything the Engine may see besides the state snapshot and the event.

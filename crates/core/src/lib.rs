@@ -35,7 +35,10 @@ pub use engine::{
     BrowserActivity, CommitFacts, Engine, EngineOutput, ReadSet, SideEffectIntent, SideEffectKind,
     StateChange, StateSnapshot,
 };
-pub use timezone::{local_date_at, BundledTimezoneProvider, DayBoundary};
+pub use timezone::{
+    calendar_day, day_number, local_date_at, local_minute_of_day, longest_run, run_through,
+    BundledTimezoneProvider, CalendarDay, DayBoundary,
+};
 
 /// The event kinds the Engine currently evaluates.
 ///

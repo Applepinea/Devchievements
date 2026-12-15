@@ -54,6 +54,16 @@ pub struct GalleryItem {
     pub unlock_source: Option<String>,
     /// Whether the user has seen it; drives the new marker.
     pub viewed: bool,
+    /// `builtin` or `user` (spec 22: the source of a rule is always visible).
+    pub source: String,
+    /// Progress toward a locked total, as `(current, target)`, when it means something.
+    ///
+    /// `None` for a rule about one commit (time of day, a weekend) and for a rule that
+    /// needs the browser extension when no browser activity was ever recorded: spec
+    /// 13.2 forbids showing a bar that can only ever read zero.
+    pub progress: Option<(u32, u32)>,
+    /// Whether the rule is fed by the browser extension (spec 13.2 capabilities).
+    pub needs_browser: bool,
 }
 
 /// Today's daily rank, which is its own system and never an achievement.
@@ -269,37 +279,103 @@ pub async fn get_storage_health(
 pub async fn get_gallery() -> Result<Vec<GalleryItem>, String> {
     let pool = pool().await?;
 
-    // The catalogue comes from the rule set, so locked achievements appear as goals.
+    // The catalogue comes from the rules -- built-in and the user's own -- so locked
+    // achievements appear as goals. A user rule that is repeatable is not a goal and
+    // lives in the repeatable list instead.
     let builtins = devchievements_achievements::builtin_achievements();
-    let ids: Vec<String> = builtins.iter().map(|a| a.achievement_id.clone()).collect();
+    let user_rules: Vec<_> = crate::settings::Settings::load(&settings_path())
+        .user_achievements
+        .into_iter()
+        .filter(|rule| !rule.repeatable)
+        .collect();
+    let ids: Vec<String> = builtins
+        .iter()
+        .map(|a| a.achievement_id.clone())
+        .chain(user_rules.iter().map(|rule| rule.id.clone()))
+        .collect();
 
     let entries = devchievements_storage::read_models::gallery(&pool, &ids)
         .await
         .map_err(|e| e.to_string())?;
+    // The same official numbers the built-ins are judged on, read once for every bar.
+    let statistics = devchievements_storage::backfill::aggregate_statistics(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let browser_seen = statistics.pull_request_merged_count
+        + statistics.release_count
+        + statistics.issue_opened_count
+        + statistics.repository_created_count
+        + statistics.star_given_count
+        > 0;
 
-    Ok(entries
+    let mut items: Vec<GalleryItem> = entries
         .into_iter()
         .map(|entry| {
-            let meta = builtins
+            if let Some(meta) = builtins
                 .iter()
-                .find(|a| a.achievement_id == entry.achievement_id);
+                .find(|a| a.achievement_id == entry.achievement_id)
+            {
+                let needs_browser = meta.required_capability()
+                    == devchievements_achievements::Capability::BrowserGithub;
+                let progress = if entry.unlocked
+                    || meta.condition.is_per_commit()
+                    || (needs_browser && !browser_seen)
+                {
+                    None
+                } else {
+                    let (current, target) = meta.condition.progress(&statistics);
+                    Some((current.min(target), target))
+                };
+                return GalleryItem {
+                    id: entry.achievement_id.clone(),
+                    name: meta.name.clone(),
+                    description: meta.description.clone(),
+                    rarity: meta.rarity.as_str().to_string(),
+                    hidden: meta.hidden,
+                    unlocked: entry.unlocked,
+                    unlocked_at: entry.unlocked_at,
+                    unlock_source: entry.unlock_source,
+                    viewed: entry.viewed,
+                    source: "builtin".to_string(),
+                    progress,
+                    needs_browser,
+                };
+            }
+            let rule = user_rules.iter().find(|r| r.id == entry.achievement_id);
             GalleryItem {
                 id: entry.achievement_id.clone(),
-                name: meta
-                    .map(|a| a.name.clone())
+                // An unlock whose rule was deleted keeps its record (spec 13.4) and is
+                // shown under its id, which is all that is left of it.
+                name: rule
+                    .map(|r| r.name.clone())
                     .unwrap_or_else(|| entry.achievement_id.clone()),
-                description: meta.map(|a| a.description.clone()).unwrap_or_default(),
-                rarity: meta
-                    .map(|a| format!("{:?}", a.rarity).to_lowercase())
+                description: rule.map(|r| r.description.clone()).unwrap_or_default(),
+                rarity: rule
+                    .map(|r| r.rarity.as_str().to_string())
                     .unwrap_or_else(|| "common".to_string()),
-                hidden: meta.map(|a| a.hidden).unwrap_or(false),
+                hidden: rule.is_some_and(|r| r.hidden),
                 unlocked: entry.unlocked,
                 unlocked_at: entry.unlocked_at,
                 unlock_source: entry.unlock_source,
                 viewed: entry.viewed,
+                source: "user".to_string(),
+                progress: None,
+                needs_browser: rule
+                    .is_some_and(|r| r.rule.metrics().iter().any(|m| m.needs_browser())),
             }
         })
-        .collect())
+        .collect();
+
+    // Catalogue order for goals, unlocked first: the page reads top to bottom.
+    items.sort_by_key(|item| {
+        (
+            !item.unlocked,
+            ids.iter()
+                .position(|id| id == &item.id)
+                .unwrap_or(usize::MAX),
+        )
+    });
+    Ok(items)
 }
 
 /// Repeatable achievements are fetched separately so a trigger can never appear as
@@ -313,18 +389,42 @@ pub async fn get_repeatable_achievements() -> Result<Vec<RepeatableAchievementIt
     )
     .await
     .map_err(|e| e.to_string())?;
-    let catalogue = devchievements_achievements::builtin_repeatable_achievements();
+    // Built-in repeatables first, then the user's own (spec 22).
+    let catalogue: Vec<(String, String, String, String)> =
+        devchievements_achievements::builtin_repeatable_achievements()
+            .into_iter()
+            .map(|a| {
+                (
+                    a.achievement_id,
+                    a.name,
+                    a.description,
+                    a.rarity.as_str().to_string(),
+                )
+            })
+            .chain(
+                crate::settings::Settings::load(&settings_path())
+                    .user_achievements
+                    .into_iter()
+                    .filter(|rule| rule.repeatable)
+                    .map(|rule| {
+                        (
+                            rule.id,
+                            rule.name,
+                            rule.description,
+                            rule.rarity.as_str().to_string(),
+                        )
+                    }),
+            )
+            .collect();
     Ok(catalogue
         .into_iter()
-        .map(|achievement| {
-            let entry = entries
-                .iter()
-                .find(|e| e.achievement_id == achievement.achievement_id);
+        .map(|(id, name, description, rarity)| {
+            let entry = entries.iter().find(|e| e.achievement_id == id);
             RepeatableAchievementItem {
-                id: achievement.achievement_id.clone(),
-                name: achievement.name.clone(),
-                description: achievement.description.clone(),
-                rarity: format!("{:?}", achievement.rarity).to_lowercase(),
+                id,
+                name,
+                description,
+                rarity,
                 trigger_count: entry.map_or(0, |e| e.trigger_count),
                 events: entry.map_or_else(Vec::new, |e| e.events.clone()),
             }
@@ -339,16 +439,12 @@ pub async fn get_daily_rank() -> Result<DailyRankView, String> {
     use devchievements_core::TimezoneProvider;
 
     let stored = crate::settings::Settings::load(&settings_path());
-    // Match the zone the ingestion path actually freezes into the local date: the
-    // desktop companion is constructed with Asia/Taipei (main.rs), and without a
-    // configured zone an empty day near midnight would otherwise be looked up under a
-    // different date and show zero commits.
-    let zone = stored
-        .timezone
-        .unwrap_or_else(|| "Asia/Taipei".to_string());
+    // Match the zone and boundary the ingestion path actually freezes into the local
+    // date (spec 12); both come from the same settings helper, so they cannot drift.
+    let zone = stored.effective_timezone();
     let now = now_ms();
     let local_date = devchievements_core::BundledTimezoneProvider::new()
-        .local_date(now, &zone, 0)
+        .local_date(now, &zone, stored.day_start_minutes)
         .ok_or_else(|| format!("cannot resolve the local date for {zone}"))?;
 
     let pool = pool().await?;
@@ -357,7 +453,8 @@ pub async fn get_daily_rank() -> Result<DailyRankView, String> {
         .map_err(|e| e.to_string())?;
     let commits = day.as_ref().map_or(0, |d| d.commit_count);
     let rank = day.and_then(|d| d.daily_rank);
-    let progress = devchievements_daily_rank::DailyRankThresholds::official().progress(commits);
+    // The user's table (spec 14.2): the page must say what the popups will say.
+    let progress = stored.rank_table().progress(commits);
 
     Ok(DailyRankView {
         local_date,
@@ -483,7 +580,7 @@ pub async fn import_history(
     let clock = crate::FixedClock;
     let tz = devchievements_core::BundledTimezoneProvider::new();
     let mut ids = crate::PlainIds::default();
-    let cfg = crate::StaticConfig;
+    let cfg = crate::StaticConfig(stored.rank_table());
     let ctx = devchievements_core::InjectedContext {
         clock: &clock,
         timezone: &tz,
@@ -491,10 +588,11 @@ pub async fn import_history(
         config: &cfg,
     };
 
+    // Spec 12: the zone and boundary live ingestion uses, so both agree on dates.
     let options = devchievements_storage::history_scan::ImportOptions {
         batch_size: 200,
-        timezone: stored.timezone.clone().unwrap_or_else(|| "UTC".to_string()),
-        day_start_minutes: 0,
+        timezone: stored.effective_timezone(),
+        day_start_minutes: stored.day_start_minutes,
     };
 
     devchievements_storage::history_scan::import_repository(
@@ -890,6 +988,12 @@ pub async fn show_popup_preview(app: tauri::AppHandle) -> Result<(), String> {
         // Filled from the saved style inside popup::show, so a caller cannot get it wrong.
         style: Default::default(),
         icon_url: crate::popup::icon_for("preview"),
+        id: "preview".to_string(),
+        other_ids: vec![],
+        rarity_key: "rare".to_string(),
+        localize: false,
+        kind: "achievement".to_string(),
+        count: 0,
     };
     // The work has to happen on the main thread, but the answer has to come back:
     // returning Ok before the window exists made the page say "Preview opened" even
@@ -1046,14 +1150,33 @@ pub fn import_sound(path: String) -> Result<StoredAsset, String> {
         return Err(format!("{name} is an image, not a sound"));
     }
 
+    // The player plays `<id>.wav` and nothing else (PlaySoundW takes PCM). An MP3 or
+    // Ogg used to be stored as-is and then never listed and never heard; it is now
+    // converted once, here, and stored under the same stem as a WAV (ADR-0024).
+    let (name, bytes, format) = match accepted.format {
+        devchievements_assets::AssetFormat::Mp3 | devchievements_assets::AssetFormat::Ogg => {
+            let wav = devchievements_sound::transcode::to_wav(&bytes).map_err(|e| e.to_string())?;
+            let stem = std::path::Path::new(&name)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .ok_or_else(|| "the selected file has no name".to_string())?;
+            // Re-checked as a WAV: the quota applies to what is actually stored.
+            let wav_name = format!("{stem}.wav");
+            devchievements_assets::accept(&wav_name, &wav, current).map_err(|e| e.to_string())?;
+            println!("SOUND transcoded from={name} to={wav_name}");
+            (wav_name, wav, "wav".to_string())
+        }
+        _ => (name, bytes, accepted.format.extension().to_string()),
+    };
+
     let destination = dir.join(&name);
     std::fs::write(&destination, &bytes).map_err(|e| e.to_string())?;
 
     println!("SOUND imported name={name}");
     Ok(StoredAsset {
         name,
-        format: accepted.format.extension().to_string(),
-        bytes: accepted.bytes as i64,
+        format,
+        bytes: bytes.len() as i64,
     })
 }
 
@@ -1065,9 +1188,18 @@ pub fn import_sound(path: String) -> Result<StoredAsset, String> {
 pub fn preview_sound(slot: String) -> crate::audio::PreviewReport {
     let report = crate::audio::preview(&slot);
     match (&report.reason, report.played) {
-        (_, true) => println!("SOUND preview slot={slot} id={} from={}", report.sound, report.source),
-        (Some(reason), _) => println!("SOUND preview slot={slot} id={} from={} played=false reason={reason}", report.sound, report.source),
-        (None, _) => println!("SOUND preview slot={slot} id={} from={}", report.sound, report.source),
+        (_, true) => println!(
+            "SOUND preview slot={slot} id={} from={}",
+            report.sound, report.source
+        ),
+        (Some(reason), _) => println!(
+            "SOUND preview slot={slot} id={} from={} played=false reason={reason}",
+            report.sound, report.source
+        ),
+        (None, _) => println!(
+            "SOUND preview slot={slot} id={} from={}",
+            report.sound, report.source
+        ),
     }
     report
 }
@@ -1213,6 +1345,126 @@ pub fn list_user_achievements() -> Vec<devchievements_achievements::definition::
     crate::settings::Settings::load(&settings_path()).user_achievements
 }
 
+/// One repository a rule may be limited to (spec 22).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryChoice {
+    /// The canonical id the rule stores.
+    pub id: String,
+    /// What the page shows: the id itself, or a stable alias in privacy mode
+    /// (spec 26.2), so the Builder never prints a name the user chose to hide.
+    pub label: String,
+}
+
+/// Every repository the companion has seen, for a rule's repository scope.
+#[tauri::command]
+pub async fn list_repository_choices() -> Result<Vec<RepositoryChoice>, String> {
+    let pool = pool().await?;
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT canonical_repository_id FROM repository_projection
+         ORDER BY commit_count DESC, canonical_repository_id ASC",
+    )
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let private = matches!(
+        crate::current_privacy_mode(),
+        devchievements_privacy::PrivacyMode::Privacy
+    );
+    Ok(ids
+        .into_iter()
+        .map(|id| RepositoryChoice {
+            label: if private {
+                devchievements_privacy::stable_alias(&id)
+            } else {
+                id.clone()
+            },
+            id,
+        })
+        .collect())
+}
+
+/// Judge a just-saved rule against the history already stored (spec 13.3
+/// `user_choice`), recording a silent backfill unlock if it already holds.
+async fn backfill_user_rule(
+    rule: &devchievements_achievements::definition::UserAchievement,
+) -> Result<bool, String> {
+    let pool = pool().await?;
+    let holds = devchievements_storage::user_rules::holds_on_history(&pool, rule)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !holds {
+        return Ok(false);
+    }
+    devchievements_storage::user_rules::record_backfill_unlock(&pool, rule, now_ms())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// What saving a rule did.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedAchievement {
+    /// The rule's id.
+    pub id: String,
+    /// Its version after the save.
+    pub version: u32,
+    /// Whether it already held on history and was unlocked silently.
+    pub backfilled: bool,
+}
+
+/// Replace one user achievement with an edited version (spec 22 "version control").
+///
+/// The id stays; the version goes up, and the new version is what later unlocks
+/// record. An unlock the old version produced is not revoked (spec 13.4).
+#[tauri::command]
+pub async fn update_achievement(
+    definition: String,
+    include_history: Option<bool>,
+) -> Result<SavedAchievement, String> {
+    let path = settings_path();
+    let mut stored = crate::settings::Settings::load(&path);
+    let parsed: devchievements_achievements::definition::AchievementDefinition =
+        serde_json::from_str(&definition).map_err(|e| e.to_string())?;
+    let Some(index) = stored
+        .user_achievements
+        .iter()
+        .position(|a| a.id == parsed.id)
+    else {
+        return Err(format!("no user achievement with id `{}`", parsed.id));
+    };
+    let others: Vec<String> = stored
+        .user_achievements
+        .iter()
+        .filter(|a| a.id != parsed.id)
+        .map(|a| a.id.clone())
+        .collect();
+    let mut achievement = devchievements_achievements::definition::validate(
+        &parsed,
+        &others,
+        devchievements_achievements::builder::ComplexityLimits::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    achievement.version = stored.user_achievements[index].version.saturating_add(1);
+    stored.user_achievements[index] = achievement.clone();
+    stored.save(&path).map_err(|e| e.to_string())?;
+
+    let backfilled = if include_history.unwrap_or(false) {
+        backfill_user_rule(&achievement).await?
+    } else {
+        false
+    };
+    println!(
+        "ACHIEVEMENT UPDATED {} v{} backfilled={backfilled}",
+        achievement.id, achievement.version
+    );
+    Ok(SavedAchievement {
+        id: achievement.id,
+        version: achievement.version,
+        backfilled,
+    })
+}
+
 /// Validate and store one user achievement.
 ///
 /// # Why the argument is JSON text
@@ -1222,7 +1474,35 @@ pub fn list_user_achievements() -> Vec<devchievements_achievements::definition::
 /// page could construct one that skipped those checks, and the two entry points (form
 /// and `--add-achievement`) would drift.
 #[tauri::command]
-pub fn add_achievement(definition: String) -> Result<String, String> {
+pub async fn add_achievement(
+    definition: String,
+    include_history: Option<bool>,
+) -> Result<SavedAchievement, String> {
+    let id = store_achievement(&definition)?;
+    let rule = crate::settings::Settings::load(&settings_path())
+        .user_achievements
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or_else(|| format!("`{id}` was saved but cannot be read back"))?;
+    // Spec 13.3 `user_choice`: the page asked. A "yes" judges the rule on the history
+    // already stored, silently; a "no" is expressed by the page as a start date.
+    let backfilled = if include_history.unwrap_or(false) {
+        backfill_user_rule(&rule).await?
+    } else {
+        false
+    };
+    if backfilled {
+        println!("ACHIEVEMENT BACKFILLED {id}");
+    }
+    Ok(SavedAchievement {
+        id,
+        version: rule.version,
+        backfilled,
+    })
+}
+
+/// Validate and store one user achievement; shared by the page and the CLI flag.
+pub fn store_achievement(definition: &str) -> Result<String, String> {
     let path = settings_path();
     let mut stored = crate::settings::Settings::load(&path);
     let existing: Vec<String> = stored
@@ -1232,7 +1512,7 @@ pub fn add_achievement(definition: String) -> Result<String, String> {
         .collect();
 
     let achievement = devchievements_achievements::definition::from_json(
-        &definition,
+        definition,
         &existing,
         devchievements_achievements::builder::ComplexityLimits::default(),
     )

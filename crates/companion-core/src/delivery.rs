@@ -328,12 +328,21 @@ fn digest_for(row: &PendingNotification) -> Option<DigestSummary> {
 
     let payload: serde_json::Value = serde_json::from_str(&row.payload).ok()?;
     let events = payload.get("events")?.as_u64()? as usize;
+    // A user achievement's name is written into the row (delivery cannot read the
+    // settings document); a built-in's comes from the catalogue.
+    let titles = payload.get("titles").and_then(|t| t.as_object());
     let unlocks = payload
         .get("unlocks")?
         .as_array()?
         .iter()
         .filter_map(|v| v.as_str())
-        .map(title_of)
+        .map(|id| {
+            titles
+                .and_then(|t| t.get(id))
+                .and_then(|name| name.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| title_of(id))
+        })
         .collect();
 
     Some(DigestSummary {
@@ -366,6 +375,20 @@ fn item_for(row: &PendingNotification) -> Option<NotificationItem> {
     match row.kind.as_str() {
         "achievement_unlocked" => {
             let id = payload.get("achievement_id")?.as_str()?;
+            // A user achievement carries its own name and rarity (spec 22); without
+            // them it used to be shown as a Common with a title guessed from its id.
+            if let Some(name) = payload.get("name").and_then(|n| n.as_str()) {
+                return Some(NotificationItem {
+                    id: id.to_string(),
+                    title: name.to_string(),
+                    rarity: payload
+                        .get("rarity")
+                        .and_then(|r| r.as_str())
+                        .and_then(rarity_for_rank)
+                        .unwrap_or(Rarity::Common),
+                    is_daily_rank: false,
+                });
+            }
             let achievement = devchievements_achievements::builtin_achievements()
                 .into_iter()
                 .find(|a| a.achievement_id == id);
@@ -387,12 +410,32 @@ fn item_for(row: &PendingNotification) -> Option<NotificationItem> {
             }
         }
         "achievement_triggered" => {
-            // Deliberately NOT a popup item. The row exists so every trigger has its
-            // own notification id and audit trail, but spec 16.4 keeps an ordinary
-            // commit to a light acknowledgement: turning each commit into a window
-            // would be a regression users would notice immediately. The trigger is
-            // still counted in the gallery, where it belongs.
-            None
+            // The built-in "Commit Complete" is deliberately NOT a popup item. The row
+            // exists so every trigger has its own notification id and audit trail, but
+            // spec 16.4 keeps an ordinary commit to a light acknowledgement: turning
+            // each commit into a window would be a regression users would notice
+            // immediately. The trigger is still counted in the gallery.
+            //
+            // A user's own repeatable achievement is different: they built it to be
+            // told, it fires only when the event makes it true, and its row says so.
+            if payload.get("popup").and_then(|p| p.as_bool()) != Some(true) {
+                return None;
+            }
+            let id = payload.get("achievement_id")?.as_str()?;
+            Some(NotificationItem {
+                id: id.to_string(),
+                title: payload
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| humanise(id)),
+                rarity: payload
+                    .get("rarity")
+                    .and_then(|r| r.as_str())
+                    .and_then(rarity_for_rank)
+                    .unwrap_or(Rarity::Common),
+                is_daily_rank: false,
+            })
         }
         "daily_rank_upgrade" => {
             let rank = payload.get("rank")?.as_str()?;

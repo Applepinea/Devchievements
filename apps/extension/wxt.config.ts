@@ -10,12 +10,9 @@ import { defineConfig } from "wxt";
 const extensionKey = readFileSync(new URL("./extension-key.pub", import.meta.url), "utf8").trim();
 
 /**
- * Devchievements extension — Phase 0 scaffold.
- *
- * SCOPE RIGHT NOW: prove that WXT + Manifest V3 builds a loadable extension and
- * that a MV3 page can instantiate the Rust Core WASM module under a CSP that
- * allows `wasm-unsafe-eval` (spec 3.3 / 30.2). Nothing here implements product
- * behaviour yet: Phase 3a is gated behind checkpoint B.
+ * Devchievements extension: detects GitHub activity and hands it to the desktop
+ * app, which judges it (ADR-0018). The popup shows delivery state, the desktop app's
+ * summary and the extension's own settings.
  *
  * WHY THE CSP IS EXPLICIT: Manifest V3 forbids `unsafe-eval` by default, and
  * WebAssembly.instantiate() is treated as eval-like. So the extension_manifest
@@ -42,7 +39,9 @@ export default defineConfig({
     // No <all_urls>: spec 27.2 limits us to verifiable GitHub activity.
     // nativeMessaging is what makes chrome.runtime.connectNative exist at all;
     // without it the bridge to the desktop companion silently cannot be built.
-    permissions: ["storage", "notifications", "nativeMessaging"],
+    // alarms: the outbox retries on a schedule that survives the worker being
+    // stopped (spec 36.1); a setTimeout would die with the worker.
+    permissions: ["storage", "notifications", "nativeMessaging", "alarms"],
     host_permissions: ["https://github.com/*"],
     // Explicit CSP so 'wasm-unsafe-eval' is provably present and testable.
     content_security_policy: {

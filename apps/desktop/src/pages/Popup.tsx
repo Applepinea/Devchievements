@@ -1,6 +1,7 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { invoke } from "../ipc";
-import { t } from "../i18n";
+import { t, tf } from "../i18n";
+import { achievementName, rarityUnlockedLine } from "../achievement-text";
 
 interface Payload {
   title: string;
@@ -11,6 +12,61 @@ interface Payload {
   iconUrl?: string | null;
   /** Appearance values, filled by the app from the saved style. */
   style?: PopupRender | null;
+  /** The leading item's id, for a localised name. */
+  id?: string;
+  /** The ids behind `others`, in order. */
+  otherIds?: string[];
+  /** Rarity as a stable key (`rare`). */
+  rarityKey?: string;
+  /** False in privacy mode: the copy was made generic on purpose and stays so. */
+  localize?: boolean;
+  /** `achievement` or `digest`. */
+  kind?: string;
+  /** For a digest, how many rewards it summarises. */
+  count?: number;
+}
+
+/**
+ * The words on the popup, in the window's language.
+ *
+ * Rust sends English text plus ids; the page names things by id so a Chinese window
+ * shows "夜猫子" rather than "Night Owl". Privacy mode keeps Rust's generic copy, and
+ * a user's own achievement keeps the name they gave it (an unknown id falls through).
+ */
+function wording(payload: Payload): { label: string; title: string; body: string } {
+  if (payload.kind === "digest") {
+    const n = payload.count ?? 0;
+    return {
+      label: t("While you were away"),
+      title:
+        n === 0
+          ? payload.title
+          : n === 1
+            ? t("1 achievement unlocked while you were away")
+            : tf("{n} achievements unlocked while you were away", { n }),
+      body: payload.body,
+    };
+  }
+  const isRank = (payload.id ?? "").startsWith("daily:");
+  const label = isRank ? t("Daily rank reached") : t("Achievement unlocked");
+  if (!payload.localize || !payload.id) {
+    const body =
+      payload.others.length > 0
+        ? payload.body + " (+" + payload.others.length + ")"
+        : payload.body;
+    return { label, title: payload.title, body };
+  }
+  const others = payload.others.map((title, i) =>
+    achievementName(payload.otherIds?.[i] ?? "", title),
+  );
+  return {
+    label,
+    title: achievementName(payload.id, payload.title),
+    body:
+      others.length > 0
+        ? others.join(" · ")
+        : rarityUnlockedLine(payload.rarityKey ?? payload.rarity),
+  };
 }
 
 interface PopupRender {
@@ -65,6 +121,7 @@ export default function Popup() {
   }, []);
 
   if (!payload) return <div className="popup" />;
+  const words = wording(payload);
 
   // Inline custom properties rather than a stylesheet rewrite: the values change per
   // notification, and a class-based approach would need one class per combination.
@@ -80,7 +137,7 @@ export default function Popup() {
     : undefined;
 
   return (
-    <div className="popup" style={cssVars}>
+    <div className={"popup rarity-" + (payload.rarityKey ?? "common")} style={cssVars}>
       <div className="popup-icon">
         {payload.iconUrl ? (
           // The image is decorative: the achievement name carries the meaning, so
@@ -94,17 +151,13 @@ export default function Popup() {
             }}
           />
         ) : (
-          <span className="popup-monogram">{monogram(payload.title)}</span>
+          <span className="popup-monogram">{monogram(words.title)}</span>
         )}
       </div>
       <div className="popup-text">
-        <div className="popup-label">{t("Achievement unlocked")}</div>
-        <div className="popup-title">{payload.title}</div>
-        <div className="popup-body">
-          {payload.others.length > 0
-            ? payload.body + " (+" + payload.others.length + ")"
-            : payload.body}
-        </div>
+        <div className="popup-label">{words.label}</div>
+        <div className="popup-title">{words.title}</div>
+        <div className="popup-body">{words.body}</div>
       </div>
     </div>
   );

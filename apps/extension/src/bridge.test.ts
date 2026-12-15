@@ -74,3 +74,23 @@ test("a commit carries its sha and is the only commit-shaped payload", () => {
     assert.notEqual(payloadFor(event({ eventType: type })).activity, "commit");
   }
 });
+
+import { parseSnapshotReply } from "./bridge.ts";
+
+test("a summary reply is accepted only when it has the expected shape", () => {
+  const good = parseSnapshotReply({
+    type: "devch:snapshot",
+    snapshot: {
+      version: 1,
+      generatedAt: 5,
+      totals: { commits: 3 },
+      achievements: [],
+    },
+  });
+  assert.ok(good.snapshot);
+  const missing = parseSnapshotReply({ type: "devch:snapshot", snapshot: null, reason: "not yet" });
+  assert.equal(missing.snapshot, null);
+  assert.equal("reason" in missing ? missing.reason : "", "not yet");
+  const future = parseSnapshotReply({ snapshot: { version: 2, generatedAt: 1, totals: {}, achievements: [] } });
+  assert.equal(future.snapshot, null, "a summary from a newer build is not guessed at");
+});

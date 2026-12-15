@@ -20,3 +20,20 @@ h2 { margin: 16px 0 6px; font-size: 11px; letter-spacing: .1em; text-transform: 
 .kind { color: #9aa3ad; font-size: 11px; }
 .repo { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .id, .date { color: #9aa3ad; font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
+.tabs { display: flex; gap: 4px; margin: 0 0 10px; }
+.tab { flex: 1; background: #1b1e24; color: #9aa3ad; border: 1px solid #262a31; border-radius: 6px; padding: 4px 0; font: inherit; cursor: pointer; }
+.tab.active { color: #e6e8ea; border-color: #3d4656; }
+button { background: #232833; color: #e6e8ea; border: 1px solid #3d4656; border-radius: 6px; padding: 4px 10px; font: inherit; cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+.small { font-size: 11px; }
+.check { display: flex; gap: 8px; align-items: center; margin: 6px 0; }
+.achievements { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; max-height: 280px; overflow: auto; }
+.achievements li { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; background: #1b1e24; border-radius: 6px; padding: 6px 8px; opacity: .6; border-left: 3px solid #3d4656; }
+.achievements li.unlocked { opacity: 1; }
+.achievements li strong { grid-column: 1; }
+.achievements li .muted { grid-column: 1; font-size: 11px; }
+.achievements li .tag { grid-column: 2; grid-row: 1 / span 2; align-self: center; font-size: 11px; color: #9aa3ad; }
+.achievements li.rarity-uncommon { border-left-color: #4caf7a; }
+.achievements li.rarity-rare { border-left-color: #4a8fe0; }
+.achievements li.rarity-epic { border-left-color: #a46be0; }
+.achievements li.rarity-legendary { border-left-color: #e0b84a; }

@@ -21,8 +21,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::builder::{ComplexityLimits, RuleError, RuleExpr};
-use crate::StatisticsSnapshot;
+use crate::builder::{ComplexityLimits, RuleError, RuleExpr, UserStatistics};
+use crate::{Rarity, StatisticsSnapshot};
 
 /// The longest name a user achievement may have.
 pub const MAX_NAME_LEN: usize = 60;
@@ -30,6 +30,80 @@ pub const MAX_NAME_LEN: usize = 60;
 pub const MAX_DESCRIPTION_LEN: usize = 240;
 /// How many user achievements may exist at once.
 pub const MAX_USER_ACHIEVEMENTS: usize = 200;
+/// How many repositories one rule may be limited to.
+pub const MAX_SCOPE_REPOSITORIES: usize = 50;
+/// The longest asset file name a rule may reference.
+pub const MAX_ASSET_NAME_LEN: usize = 128;
+
+/// Which events a user rule counts (spec 22: time range and repository).
+///
+/// An empty scope counts everything, which is what every rule written before this
+/// existed meant. A scope narrows the statistics the rule sees; it never changes what
+/// a built-in sees (spec 13.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleScope {
+    /// Canonical repository ids; empty means every repository.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<String>,
+    /// First local date counted, inclusive (`YYYY-MM-DD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_date: Option<String>,
+    /// Last local date counted, inclusive (`YYYY-MM-DD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_date: Option<String>,
+}
+
+impl RuleScope {
+    /// Whether the scope counts everything.
+    pub fn is_unscoped(&self) -> bool {
+        self.repositories.is_empty() && self.from_date.is_none() && self.to_date.is_none()
+    }
+
+    /// Whether an event in `repository` on `local_date` is counted.
+    ///
+    /// Dates are compared as `YYYY-MM-DD` strings, which order like the dates they
+    /// name; `local_date` is the frozen one from ingestion (spec 12).
+    pub fn contains(&self, repository: &str, local_date: &str) -> bool {
+        let repository_ok =
+            self.repositories.is_empty() || self.repositories.iter().any(|r| r == repository);
+        let from_ok = self
+            .from_date
+            .as_deref()
+            .is_none_or(|from| local_date >= from);
+        let to_ok = self.to_date.as_deref().is_none_or(|to| local_date <= to);
+        repository_ok && from_ok && to_ok
+    }
+}
+
+fn default_rarity() -> Rarity {
+    Rarity::Common
+}
+
+/// Whether a string is a real `YYYY-MM-DD` calendar date shape.
+///
+/// Month and day ranges are checked; the exact length of February is not, because a
+/// range bound of "02-30" still orders correctly and rejecting it would only annoy.
+fn is_date(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let digits = |range: std::ops::Range<usize>| -> Option<u32> { text.get(range)?.parse().ok() };
+    matches!(
+        (digits(0..4), digits(5..7), digits(8..10)),
+        (Some(_), Some(m), Some(d)) if (1..=12).contains(&m) && (1..=31).contains(&d)
+    )
+}
+
+/// Whether a string is a bare file name in the assets folder.
+fn is_asset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= MAX_ASSET_NAME_LEN
+        && !name.contains(['/', '\\'])
+        && !name.contains("..")
+        && !name.chars().any(char::is_control)
+}
 
 /// Why a submitted definition was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +154,24 @@ pub struct AchievementDefinition {
     pub description: String,
     /// The condition tree.
     pub rule: RuleExpr,
+    /// Rarity, for styling, merge order and the default sound (spec 22).
+    #[serde(default = "default_rarity")]
+    pub rarity: Rarity,
+    /// Hidden until unlocked (spec 13.5).
+    #[serde(default)]
+    pub hidden: bool,
+    /// Whether it may fire more than once (spec 22).
+    #[serde(default)]
+    pub repeatable: bool,
+    /// A sound from the assets folder played for this achievement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<String>,
+    /// An image from the assets folder shown for this achievement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Which events the rule counts.
+    #[serde(default, skip_serializing_if = "RuleScope::is_unscoped")]
+    pub scope: RuleScope,
 }
 
 /// A validated user achievement.
@@ -96,6 +188,56 @@ pub struct UserAchievement {
     pub rule: RuleExpr,
     /// Rule version, incremented by the caller when a rule changes meaning.
     pub version: u32,
+    /// Rarity.
+    #[serde(default = "default_rarity")]
+    pub rarity: Rarity,
+    /// Hidden until unlocked.
+    #[serde(default)]
+    pub hidden: bool,
+    /// Whether it may fire more than once.
+    #[serde(default)]
+    pub repeatable: bool,
+    /// Asset file name of its sound, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<String>,
+    /// Asset file name of its image, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Which events it counts.
+    #[serde(default, skip_serializing_if = "RuleScope::is_unscoped")]
+    pub scope: RuleScope,
+}
+
+/// What one event means for one user rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Judgement {
+    /// Nothing to record.
+    Nothing,
+    /// A permanent achievement unlocked for the first time.
+    Unlock,
+    /// A repeatable achievement fired for this event.
+    Trigger,
+    /// The step budget ran out; spec 22 treats the rule as invalid, not as unmet.
+    Exhausted,
+}
+
+/// Map the official statistics onto the metrics a user rule reads.
+///
+/// `active_days` is not part of the official snapshot (no built-in reads it); the
+/// caller that has it fills it in.
+pub fn user_statistics_from(statistics: &StatisticsSnapshot) -> UserStatistics {
+    UserStatistics {
+        commits: statistics.commit_count,
+        pull_requests_merged: statistics.pull_request_merged_count,
+        releases: statistics.release_count,
+        streak_days: statistics.longest_streak_days,
+        issues_opened: statistics.issue_opened_count,
+        repositories_created: statistics.repository_created_count,
+        stars_given: statistics.star_given_count,
+        daily_commits: statistics.daily_commit_count,
+        active_days: 0,
+        repositories: statistics.repositories_with_commits,
+    }
 }
 
 impl UserAchievement {
@@ -109,16 +251,54 @@ impl UserAchievement {
     /// A rule that runs out of its step budget reports `exhausted`; spec 22 requires it
     /// to be treated as invalid and disabled, never as "not satisfied yet".
     pub fn evaluate(&self, statistics: &StatisticsSnapshot) -> crate::builder::Evaluation {
-        let stats = crate::builder::UserStatistics {
-            commits: statistics.commit_count,
-            pull_requests_merged: statistics.pull_request_merged_count,
-            releases: statistics.release_count,
-            streak_days: statistics.longest_streak_days,
-        };
+        self.evaluate_user(&user_statistics_from(statistics))
+    }
+
+    /// Evaluate against statistics already narrowed to this rule's scope.
+    pub fn evaluate_user(&self, statistics: &UserStatistics) -> crate::builder::Evaluation {
         self.rule.evaluate(
-            &stats,
+            statistics,
             crate::builder::ComplexityLimits::default().max_steps,
         )
+    }
+
+    /// Decide what one event means for this rule, given its statistics just before
+    /// and just after the event.
+    ///
+    /// # Why a repeatable rule looks at "before"
+    ///
+    /// "Fire on every event that satisfies the rule" would make "5 commits in a day"
+    /// fire on the 5th, 6th and 7th commit of the same day. A repeatable rule fires
+    /// when the event makes it TRUE: the 5th commit of each day, once. A permanent rule
+    /// needs no such care -- it is skipped once unlocked (spec 13.1).
+    pub fn judge(
+        &self,
+        before: &UserStatistics,
+        after: &UserStatistics,
+        already_unlocked: bool,
+    ) -> Judgement {
+        if !self.repeatable && already_unlocked {
+            return Judgement::Nothing;
+        }
+        let now = self.evaluate_user(after);
+        if now.exhausted {
+            return Judgement::Exhausted;
+        }
+        if !now.satisfied {
+            return Judgement::Nothing;
+        }
+        if !self.repeatable {
+            return Judgement::Unlock;
+        }
+        let earlier = self.evaluate_user(before);
+        if earlier.exhausted {
+            return Judgement::Exhausted;
+        }
+        if earlier.satisfied {
+            Judgement::Nothing
+        } else {
+            Judgement::Trigger
+        }
     }
 }
 
@@ -134,6 +314,7 @@ pub fn newly_satisfied(
 ) -> Vec<String> {
     achievements
         .iter()
+        .filter(|a| !a.repeatable)
         .filter(|a| !existing_unlocks.iter().any(|id| id == &a.id))
         .filter(|a| {
             let outcome = a.evaluate(statistics);
@@ -188,6 +369,14 @@ pub fn validate(
         return Err(DefinitionError::DuplicateId(definition.id.clone()));
     }
 
+    // The cap was declared but never applied; every commit judges every rule, so an
+    // unbounded list is an unbounded cost per commit.
+    if existing.len() >= MAX_USER_ACHIEVEMENTS {
+        return Err(DefinitionError::Invalid(format!(
+            "at most {MAX_USER_ACHIEVEMENTS} achievements of your own can exist at once"
+        )));
+    }
+
     let name = definition.name.trim();
     if name.is_empty() || name.chars().count() > MAX_NAME_LEN {
         return Err(DefinitionError::BadText(format!(
@@ -206,12 +395,93 @@ pub fn validate(
         .validate(limits)
         .map_err(|e: RuleError| DefinitionError::TooComplex(e.to_string()))?;
 
+    validate_presentation(definition)?;
+    let scope = validate_scope(&definition.scope)?;
+
     Ok(UserAchievement {
         id: definition.id.clone(),
         name: name.to_string(),
         description: description.to_string(),
         rule: definition.rule.clone(),
         version: 1,
+        rarity: definition.rarity,
+        hidden: definition.hidden,
+        repeatable: definition.repeatable,
+        sound: definition.sound.clone(),
+        image: definition.image.clone(),
+        scope,
+    })
+}
+
+/// Rarity, visibility, repetition and assets (spec 22).
+fn validate_presentation(definition: &AchievementDefinition) -> Result<(), DefinitionError> {
+    // A hidden achievement is revealed by its one unlock. A repeatable one has no
+    // single unlock to reveal it, so the combination would stay "???" forever while
+    // firing again and again.
+    if definition.hidden && definition.repeatable {
+        return Err(DefinitionError::Invalid(
+            "a repeatable achievement cannot be hidden".to_string(),
+        ));
+    }
+    for (label, asset) in [("sound", &definition.sound), ("image", &definition.image)] {
+        if let Some(name) = asset {
+            if !is_asset_name(name) {
+                return Err(DefinitionError::BadText(format!(
+                    "{label} must be the plain name of an imported file"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The time range and repositories (spec 22). Returns the scope as it is stored:
+/// trimmed, deduplicated, with empty bounds dropped.
+fn validate_scope(scope: &RuleScope) -> Result<RuleScope, DefinitionError> {
+    let bound = |value: &Option<String>| -> Result<Option<String>, DefinitionError> {
+        match value.as_deref().map(str::trim) {
+            None | Some("") => Ok(None),
+            Some(date) if is_date(date) => Ok(Some(date.to_string())),
+            Some(date) => Err(DefinitionError::Invalid(format!(
+                "`{date}` is not a YYYY-MM-DD date"
+            ))),
+        }
+    };
+    let from_date = bound(&scope.from_date)?;
+    let to_date = bound(&scope.to_date)?;
+    if let (Some(from), Some(to)) = (&from_date, &to_date) {
+        if from > to {
+            return Err(DefinitionError::Invalid(format!(
+                "the range starts on {from}, after it ends on {to}"
+            )));
+        }
+    }
+
+    let mut repositories: Vec<String> = Vec::new();
+    for repository in &scope.repositories {
+        let repository = repository.trim();
+        if repository.is_empty()
+            || repository.chars().count() > 512
+            || repository.chars().any(char::is_control)
+        {
+            return Err(DefinitionError::Invalid(
+                "a repository in the scope is empty or malformed".to_string(),
+            ));
+        }
+        if !repositories.iter().any(|r| r == repository) {
+            repositories.push(repository.to_string());
+        }
+    }
+    if repositories.len() > MAX_SCOPE_REPOSITORIES {
+        return Err(DefinitionError::Invalid(format!(
+            "a rule may name at most {MAX_SCOPE_REPOSITORIES} repositories"
+        )));
+    }
+
+    Ok(RuleScope {
+        repositories,
+        from_date,
+        to_date,
     })
 }
 
@@ -239,6 +509,12 @@ mod tests {
                 metric: crate::builder::UserMetric::Commits,
                 at_least: 10,
             }),
+            rarity: Rarity::Common,
+            hidden: false,
+            repeatable: false,
+            sound: None,
+            image: None,
+            scope: RuleScope::default(),
         }
     }
 
@@ -472,11 +748,149 @@ mod tests {
                     at_least: 5,
                 }),
                 version: 1,
+                rarity: Rarity::Common,
+                hidden: false,
+                repeatable: false,
+                sound: None,
+                image: None,
+                scope: RuleScope::default(),
             };
             assert!(
                 achievement.evaluate(statistics).satisfied,
                 "{metric:?} did not reach its statistic"
             );
         }
+    }
+
+    #[test]
+    fn a_document_written_before_rarity_existed_still_loads() {
+        // Settings files already hold rules without the newer fields.
+        let json = r#"{"id":"old","name":"Old","description":"","rule":{"op":"condition","metric":"commits","at_least":3},"version":1}"#;
+        let user: UserAchievement = serde_json::from_str(json).expect("legacy shape");
+        assert_eq!(user.rarity, Rarity::Common);
+        assert!(!user.hidden && !user.repeatable);
+        assert!(user.scope.is_unscoped());
+    }
+
+    #[test]
+    fn a_hidden_repeatable_is_refused() {
+        let mut d = definition("both");
+        d.hidden = true;
+        d.repeatable = true;
+        assert!(matches!(
+            validate(&d, &[], ComplexityLimits::default()),
+            Err(DefinitionError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_reversed_or_malformed_range_is_refused() {
+        let mut d = definition("range");
+        d.scope.from_date = Some("2026-12-31".to_string());
+        d.scope.to_date = Some("2026-01-01".to_string());
+        assert!(validate(&d, &[], ComplexityLimits::default()).is_err());
+        d.scope.from_date = Some("2026-13-01".to_string());
+        d.scope.to_date = None;
+        assert!(validate(&d, &[], ComplexityLimits::default()).is_err());
+    }
+
+    #[test]
+    fn an_asset_must_be_a_plain_file_name() {
+        let mut d = definition("asset");
+        d.sound = Some("../../secret.wav".to_string());
+        assert!(matches!(
+            validate(&d, &[], ComplexityLimits::default()),
+            Err(DefinitionError::BadText(_))
+        ));
+        d.sound = Some("fanfare.wav".to_string());
+        d.image = Some("badge.png".to_string());
+        let user = validate(&d, &[], ComplexityLimits::default()).expect("valid");
+        assert_eq!(user.sound.as_deref(), Some("fanfare.wav"));
+    }
+
+    #[test]
+    fn the_scope_is_stored_trimmed_and_deduplicated() {
+        let mut d = definition("scoped");
+        d.scope = RuleScope {
+            repositories: vec![" github:o/a ".to_string(), "github:o/a".to_string()],
+            from_date: Some(" ".to_string()),
+            to_date: Some("2026-12-31".to_string()),
+        };
+        let user = validate(&d, &[], ComplexityLimits::default()).expect("valid");
+        assert_eq!(user.scope.repositories, vec!["github:o/a".to_string()]);
+        assert_eq!(user.scope.from_date, None);
+        assert!(user.scope.contains("github:o/a", "2026-12-31"));
+        assert!(!user.scope.contains("github:o/a", "2027-01-01"));
+        assert!(!user.scope.contains("github:o/b", "2026-06-01"));
+    }
+
+    fn user(
+        repeatable: bool,
+        metric: crate::builder::UserMetric,
+        at_least: u32,
+    ) -> UserAchievement {
+        let mut d = definition("judged");
+        d.repeatable = repeatable;
+        d.rule = RuleExpr::Condition(crate::builder::Condition { metric, at_least });
+        validate(&d, &[], ComplexityLimits::default()).expect("valid")
+    }
+
+    #[test]
+    fn a_repeatable_fires_on_the_event_that_makes_it_true() {
+        use crate::builder::UserMetric::DailyCommits;
+        let rule = user(true, DailyCommits, 5);
+        let day = |n| UserStatistics {
+            daily_commits: n,
+            ..Default::default()
+        };
+        assert_eq!(rule.judge(&day(3), &day(4), false), Judgement::Nothing);
+        assert_eq!(rule.judge(&day(4), &day(5), false), Judgement::Trigger);
+        assert_eq!(rule.judge(&day(5), &day(6), true), Judgement::Nothing);
+        // A new day starts below the line again.
+        assert_eq!(rule.judge(&day(4), &day(5), true), Judgement::Trigger);
+    }
+
+    #[test]
+    fn a_permanent_rule_unlocks_once() {
+        use crate::builder::UserMetric::Commits;
+        let rule = user(false, Commits, 2);
+        let n = |c| UserStatistics {
+            commits: c,
+            ..Default::default()
+        };
+        assert_eq!(rule.judge(&n(1), &n(2), false), Judgement::Unlock);
+        assert_eq!(rule.judge(&n(2), &n(3), true), Judgement::Nothing);
+    }
+
+    #[test]
+    fn newly_satisfied_leaves_repeatables_to_their_own_path() {
+        use crate::builder::UserMetric::Commits;
+        let rule = user(true, Commits, 1);
+        let s = crate::StatisticsSnapshot {
+            commit_count: 3,
+            ..Default::default()
+        };
+        assert!(newly_satisfied(&[rule], &s, &[]).is_empty());
+    }
+
+    #[test]
+    fn the_number_of_user_achievements_is_capped() {
+        let existing: Vec<String> = (0..MAX_USER_ACHIEVEMENTS)
+            .map(|i| format!("r{i}"))
+            .collect();
+        assert!(matches!(
+            validate(
+                &definition("one-more"),
+                &existing,
+                ComplexityLimits::default()
+            ),
+            Err(DefinitionError::Invalid(_))
+        ));
+        assert!(validate(
+            &definition("one-more"),
+            &existing[1..],
+            ComplexityLimits::default()
+        )
+        .is_ok());
     }
 }

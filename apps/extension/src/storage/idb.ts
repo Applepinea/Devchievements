@@ -9,11 +9,15 @@
  */
 
 import type { BrowserEvent, EventType } from "../events.ts";
+import type { OutboxEntry, OutboxStore } from "../outbox.ts";
 import type { EventStore } from "./store.ts";
 
 const DB_NAME = "devchievements";
-const DB_VERSION = 2;
+// 3: the outbox store (spec 36.1). Earlier versions are upgraded in place; the events
+// store and its indexes are kept as they are.
+const DB_VERSION = 3;
 const STORE = "events";
+const OUTBOX = "outbox";
 const EVENT_TYPES: readonly EventType[] = [
   "commit_created",
   "release_published",
@@ -41,6 +45,9 @@ function open(): Promise<IDBDatabase> {
       }
       if (!store.indexNames.contains("by_event_type")) {
         store.createIndex("by_event_type", "eventType");
+      }
+      if (!db.objectStoreNames.contains(OUTBOX)) {
+        db.createObjectStore(OUTBOX, { keyPath: "eventId" });
       }
     };
     request.onsuccess = () => {
@@ -71,6 +78,15 @@ export class IndexedDbEventStore implements EventStore {
       };
       req.onsuccess = () => resolve(true);
       tx.onabort = () => reject(tx.error);
+    });
+  }
+
+  async get(eventId: string): Promise<BrowserEvent | null> {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const req = db.transaction(STORE, "readonly").objectStore(STORE).get(eventId);
+      req.onsuccess = () => resolve((req.result as BrowserEvent | undefined) ?? null);
+      req.onerror = () => reject(req.error);
     });
   }
 
@@ -107,6 +123,45 @@ export class IndexedDbEventStore implements EventStore {
       tx.oncomplete = () => resolve(counts);
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error);
+    });
+  }
+}
+
+/** The outbox, in the same database as the events it refers to. */
+export class IndexedDbOutboxStore implements OutboxStore {
+  async enqueue(entry: OutboxEntry): Promise<boolean> {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(OUTBOX, "readwrite");
+      const req = tx.objectStore(OUTBOX).add(entry);
+      // An existing entry is "already queued", not a failure.
+      req.onerror = (err) => {
+        err.preventDefault();
+        err.stopPropagation();
+        resolve(false);
+      };
+      req.onsuccess = () => resolve(true);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+
+  async put(entry: OutboxEntry): Promise<void> {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(OUTBOX, "readwrite");
+      tx.objectStore(OUTBOX).put(entry);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+
+  async all(): Promise<OutboxEntry[]> {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const req = db.transaction(OUTBOX, "readonly").objectStore(OUTBOX).getAll();
+      req.onsuccess = () => resolve(req.result as OutboxEntry[]);
+      req.onerror = () => reject(req.error);
     });
   }
 }

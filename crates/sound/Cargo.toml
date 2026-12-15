@@ -9,6 +9,9 @@ description = "Sound selection and priority resolution (spec 19)."
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+# Pure-Rust decoders, used only to turn an imported MP3 or Ogg into the WAV the player
+# plays (ADR-0024). No system codec and no unsafe code of ours.
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "wav", "pcm"] }
 
 [dev-dependencies]
 serde_json = "1"

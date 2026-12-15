@@ -31,7 +31,7 @@ use devchievements_events::{
     SchemaVersion, SourceConfidence,
 };
 use devchievements_git_hooks::spool::{Record, Spool, SpoolError};
-use devchievements_notifications::freshness_action;
+use devchievements_notifications::{freshness_action_with, FreshnessBands};
 use devchievements_storage::ingest::{self, IngestOutcome};
 use devchievements_storage::projections;
 use sqlx::SqlitePool;
@@ -50,6 +50,13 @@ pub struct CompanionConfig {
     /// They live in the settings document, which the storage layer never reads and
     /// the Engine never receives, so they arrive through the caller that owns both.
     pub user_rules: Vec<devchievements_achievements::definition::UserAchievement>,
+    /// The user's daily-rank table (spec 14.2), or `None` for the official one.
+    ///
+    /// Only the daily rank reads it; built-in achievements keep their fixed numbers
+    /// (spec 13.3), which the Engine guarantees, not this field.
+    pub daily_rank_thresholds: Option<devchievements_core::daily_rank::DailyRankThresholds>,
+    /// Where the full-notification, summary and silent bands begin (spec 16.3).
+    pub freshness: FreshnessBands,
 }
 
 impl CompanionConfig {
@@ -60,8 +67,69 @@ impl CompanionConfig {
             timezone: timezone.into(),
             day_start_minutes: 0,
             user_rules: Vec::new(),
+            daily_rank_thresholds: None,
+            freshness: FreshnessBands::default(),
         }
     }
+}
+
+/// The IANA zone the operating system says the user is in, or `UTC`.
+///
+/// Spec 12 makes the user's local zone the default. This used to be a hard-coded
+/// `Asia/Taipei` in both entry points, which is right for exactly one place on Earth
+/// and silently wrong everywhere else. A zone the user picked in settings still wins;
+/// this is only the default.
+pub fn system_timezone() -> String {
+    jiff::tz::TimeZone::try_system()
+        .ok()
+        .and_then(|tz| tz.iana_name().map(|name| name.to_string()))
+        .unwrap_or_else(|| "UTC".to_string())
+}
+
+/// Build the user's daily-rank table from the settings document's four minimums
+/// (Uncommon, Rare, Epic, Legendary; Common is always one commit).
+///
+/// `None` for anything that is not a valid ascending table: an invalid table falls
+/// back to the official one rather than to some guess, and the settings page shows
+/// the same validation before it ever saves one.
+pub fn thresholds_from_minimums(
+    minimums: &[u32],
+) -> Option<devchievements_core::daily_rank::DailyRankThresholds> {
+    use devchievements_core::daily_rank::{DailyRank, DailyRankThresholds};
+    let [uncommon, rare, epic, legendary] = minimums else {
+        return None;
+    };
+    // Each rank must need strictly more than the one below it. The generic table
+    // sorts by minimum, which would quietly accept "Rare at 4, Uncommon at 5" as a
+    // reordering instead of the mistake it is.
+    if !(1 < *uncommon && uncommon < rare && rare < epic && epic < legendary) {
+        return None;
+    }
+    DailyRankThresholds::custom(vec![
+        (1, DailyRank::Common),
+        (*uncommon, DailyRank::Uncommon),
+        (*rare, DailyRank::Rare),
+        (*epic, DailyRank::Epic),
+        (*legendary, DailyRank::Legendary),
+    ])
+    .ok()
+}
+
+/// Resolve the zone to use: the configured one if it is a real IANA zone, else the
+/// system's.
+pub fn effective_timezone(configured: Option<&str>) -> String {
+    configured
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .filter(|name| {
+            devchievements_core::TimezoneProvider::canonicalize(
+                &devchievements_core::BundledTimezoneProvider::new(),
+                name,
+            )
+            .is_some()
+        })
+        .map(str::to_string)
+        .unwrap_or_else(system_timezone)
 }
 
 /// What one drain did.
@@ -120,6 +188,28 @@ impl Companion {
         rules: Vec<devchievements_achievements::definition::UserAchievement>,
     ) {
         self.config.user_rules = rules;
+    }
+
+    /// Swap in the user's date and rank preferences (spec 12, 14.2).
+    ///
+    /// Read fresh before every drain for the same reason as the rules: a zone or a
+    /// threshold the user changes must apply to the next commit, not after a restart.
+    /// A change here affects NEW events only; `local_date` is frozen at ingestion
+    /// (spec 12), and recomputing history is a separate, explicit action.
+    pub fn apply_preferences(
+        &mut self,
+        timezone: String,
+        day_start_minutes: u16,
+        daily_rank_thresholds: Option<devchievements_core::daily_rank::DailyRankThresholds>,
+    ) {
+        self.config.timezone = timezone;
+        self.config.day_start_minutes = day_start_minutes;
+        self.config.daily_rank_thresholds = daily_rank_thresholds;
+    }
+
+    /// Swap in the user's freshness bands (spec 16.3). Applies to the next drain.
+    pub fn set_freshness(&mut self, bands: FreshnessBands) {
+        self.config.freshness = bands;
     }
 
     /// Drain the Spool once.
@@ -193,7 +283,7 @@ impl Companion {
         let occurred = event.occurred_at;
         let age = (now_millis() - occurred).max(0);
         // Spec 16.3: age decides presentation, not whether the event counts.
-        let fresh = freshness_action(age);
+        let fresh = freshness_action_with(age, self.config.freshness);
 
         // Only a commit may be counted as a commit. Every event used to reach
         // `evaluate_commit`, whose only input is `CommitFacts`, so a merged pull
@@ -222,7 +312,9 @@ impl Companion {
         let clock = SystemClock;
         let tz = BundledTimezoneProvider::new();
         let mut ids = UuidishIds::new();
-        let cfg = StaticConfig;
+        let cfg = StaticConfig {
+            thresholds: self.config.daily_rank_thresholds.clone(),
+        };
         let ctx = InjectedContext {
             clock: &clock,
             timezone: &tz,
@@ -333,14 +425,31 @@ impl Companion {
                 let clock = SystemClock;
                 let tz = BundledTimezoneProvider::new();
                 let mut ids = UuidishIds::new();
-                let cfg = StaticConfig;
+                let cfg = StaticConfig { thresholds: None };
                 let ctx = InjectedContext {
                     clock: &clock,
                     timezone: &tz,
                     ids: &mut ids,
                     config: &cfg,
                 };
-                devchievements_git_hooks::browser_event::to_event(&report, &ctx)
+                let mut event = devchievements_git_hooks::browser_event::to_event(&report, &ctx)?;
+                // Spec 12: every event's `local_date` uses the user's zone and day
+                // boundary. The report itself carries only an instant, and dating it
+                // in UTC put an evening merge in Taipei on the previous day -- which a
+                // date-ranged user rule would then count in the wrong month.
+                let boundary =
+                    devchievements_core::DayBoundary::from_minutes(self.config.day_start_minutes)
+                        .ok()?;
+                if let Some(date) = devchievements_core::local_date_at(
+                    event.occurred_at,
+                    &self.config.timezone,
+                    boundary,
+                ) {
+                    event.local_date = LocalDate::new(date)?;
+                    event.timezone = self.config.timezone.clone();
+                    event.date_policy = self.config.day_start_minutes;
+                }
+                Some(event)
             }
             // Everything else keeps the original hook shape, including records written
             // before this field existed (they have no kind at all).
@@ -463,10 +572,17 @@ impl devchievements_core::IdGenerator for UuidishIds {
 }
 
 #[derive(Debug)]
-struct StaticConfig;
+struct StaticConfig {
+    thresholds: Option<devchievements_core::daily_rank::DailyRankThresholds>,
+}
 impl devchievements_core::ConfigurationProvider for StaticConfig {
     fn config_version(&self) -> u64 {
         1
+    }
+    fn daily_rank_thresholds(&self) -> devchievements_core::daily_rank::DailyRankThresholds {
+        self.thresholds
+            .clone()
+            .unwrap_or_else(devchievements_core::daily_rank::DailyRankThresholds::official)
     }
 }
 

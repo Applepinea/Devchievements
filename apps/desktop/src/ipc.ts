@@ -45,6 +45,12 @@ export interface GalleryItem {
   unlockedAt: number | null;
   unlockSource: string | null;
   viewed: boolean;
+  /** `builtin` or `user` (spec 22). */
+  source: "builtin" | "user";
+  /** `[current, target]` toward a locked total, or null when a bar would mislead. */
+  progress: [number, number] | null;
+  /** Whether the browser extension feeds this achievement (spec 13.2). */
+  needsBrowser: boolean;
 }
 
 export interface RepeatableTrigger {
@@ -199,6 +205,14 @@ export interface SettingsView {
   startWithWindows: boolean;
   /** UI language setting: system, en or zh-CN. */
   language: string;
+  /** The zone new events are dated in: the chosen one or the system's (spec 12). */
+  effectiveTimezone: string;
+  /** Day boundary, minutes after local midnight (spec 12). */
+  dayStartMinutes: number;
+  /** Minimums for Uncommon, Rare, Epic, Legendary; null = official table (spec 14.2). */
+  dailyRankThresholds: number[] | null;
+  /** How late arrivals are presented (spec 16.3). */
+  digest: DigestPreferences;
   databaseBytes: number;
   githubLogins: LoginMapping[];
   filters: FilterSet;
@@ -210,6 +224,15 @@ export interface SettingsView {
    * were ignored, so the page shows a banner instead of silently displaying defaults.
    */
   loadWarning: string | null;
+}
+
+export interface DigestPreferences {
+  /** Events at most this many minutes old get a full celebration. */
+  freshMinutes: number;
+  /** Events at most this many hours old are summarised; older ones are silent. */
+  digestHours: number;
+  /** Show the summary as a small window as well as in the tray tooltip. */
+  window: boolean;
 }
 
 export interface StatusView {
@@ -426,9 +449,24 @@ export type RuleExpr =
 
 export type UserMetric =
   | "commits"
+  | "daily_commits"
+  | "streak_days"
+  | "active_days"
+  | "repositories"
   | "pull_requests_merged"
   | "releases"
-  | "streak_days";
+  | "issues_opened"
+  | "repositories_created"
+  | "stars_given";
+
+export type Rarity = "common" | "uncommon" | "rare" | "epic" | "legendary";
+
+/** Which events a rule counts (spec 22). Empty means everything. */
+export interface RuleScope {
+  repositories?: string[];
+  fromDate?: string;
+  toDate?: string;
+}
 
 export interface UserAchievement {
   id: string;
@@ -436,7 +474,30 @@ export interface UserAchievement {
   description: string;
   rule: RuleExpr;
   version: number;
+  rarity: Rarity;
+  hidden: boolean;
+  repeatable: boolean;
+  sound?: string;
+  image?: string;
+  scope?: RuleScope;
 }
+
+/** What saving a rule did. */
+export interface SavedAchievement {
+  id: string;
+  version: number;
+  /** It already held on stored history and was unlocked silently. */
+  backfilled: boolean;
+}
+
+/** A repository a rule may be limited to; `label` respects privacy mode. */
+export interface RepositoryChoice {
+  id: string;
+  label: string;
+}
+
+export const listRepositoryChoices = () =>
+  invoke<RepositoryChoice[]>("list_repository_choices");
 
 /**
  * Store a user achievement definition.
@@ -445,8 +506,18 @@ export interface UserAchievement {
  * that skipped `definition::validate`; the same entry point the CLI uses is the one
  * the form uses.
  */
-export const addAchievement = (definition: unknown) =>
-  invoke<string>("add_achievement", { definition: JSON.stringify(definition) });
+export const addAchievement = (definition: unknown, includeHistory: boolean) =>
+  invoke<SavedAchievement>("add_achievement", {
+    definition: JSON.stringify(definition),
+    includeHistory,
+  });
+
+/** Replace a stored rule with an edited version; its version goes up (spec 22). */
+export const updateAchievement = (definition: unknown, includeHistory: boolean) =>
+  invoke<SavedAchievement>("update_achievement", {
+    definition: JSON.stringify(definition),
+    includeHistory,
+  });
 
 /** Remove one user achievement. */
 export const removeAchievement = (id: string) => invoke<void>("remove_achievement", { id });

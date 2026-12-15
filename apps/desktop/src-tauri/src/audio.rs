@@ -266,47 +266,21 @@ pub fn retain_for_playback(bytes: &[u8]) -> PlaybackBuffer {
 ///
 /// Spec 16.6 says one sound plays per event and never several at once, so the fix is not
 /// to mix them: it is to let each one finish before starting the next.
+///
+/// WAV, MP3 and Ogg (Vorbis, Opus) are measured from their own headers by the sound
+/// crate. Only WAV used to be read, so an imported MP3 had no gate and could still be
+/// cut off by the next notification.
 pub fn duration_ms(buffer: &PlaybackBuffer) -> Option<u64> {
-    wav_format(buffer.0.as_ref())
+    devchievements_sound::duration::duration_ms(buffer.0.as_ref())
 }
 
-/// Bytes per second and total data bytes, from a WAV header.
+/// Milliseconds of audio in a WAV file, from its header.
+///
+/// Kept as a name for the tests below; the parsing lives in the sound crate, next to
+/// the MP3 and Ogg readers, so there is one implementation of each format.
+#[cfg(test)]
 fn wav_format(wav: &[u8]) -> Option<u64> {
-    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
-        return None;
-    }
-    let mut offset = 12;
-    let mut byte_rate = 0u32;
-    while offset + 8 <= wav.len() {
-        let id = &wav[offset..offset + 4];
-        let size = u32::from_le_bytes([
-            wav[offset + 4],
-            wav[offset + 5],
-            wav[offset + 6],
-            wav[offset + 7],
-        ]) as usize;
-        let body = offset + 8;
-        if id == b"fmt " && body + 16 <= wav.len() {
-            byte_rate = u32::from_le_bytes([
-                wav[body + 8],
-                wav[body + 9],
-                wav[body + 10],
-                wav[body + 11],
-            ]);
-        }
-        if id == b"data" {
-            if byte_rate == 0 {
-                return None;
-            }
-            // The declared size may exceed the bytes present (a truncated file); the
-            // shorter of the two is what will actually be heard.
-            let available = (wav.len() - body) as u32;
-            let bytes = size.min(available as usize) as u32;
-            return Some(u64::from(bytes) * 1000 / u64::from(byte_rate));
-        }
-        offset = body.saturating_add(size).saturating_add(size % 2);
-    }
-    None
+    devchievements_sound::duration::wav_ms(wav)
 }
 
 /// Silence from now until the sound that started at `started` would have finished.
@@ -481,7 +455,10 @@ fn play_memory(buffer: &PlaybackBuffer) {
     if !ok.as_bool() {
         // Reported rather than swallowed: "the sound sometimes does not play" is
         // otherwise undiscoverable, because PlaySoundW only returns a boolean.
-        eprintln!("sound: PlaySoundW refused the buffer ({} bytes)", buffer.len());
+        eprintln!(
+            "sound: PlaySoundW refused the buffer ({} bytes)",
+            buffer.len()
+        );
     }
 }
 
@@ -580,7 +557,10 @@ pub fn preview(slot: &str) -> PreviewReport {
                 sound,
                 source,
                 played: false,
-                reason: Some(format!("no file on disk for sound id `{}`", selection.sound)),
+                reason: Some(format!(
+                    "no file on disk for sound id `{}`",
+                    selection.sound
+                )),
             };
         }
     };
@@ -664,7 +644,6 @@ fn play_file(_path: &Path) {
     // No playback layer outside Windows for now.
 }
 
-
 #[cfg(test)]
 mod playback_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -729,7 +708,11 @@ mod playback_tests {
 
         drop(handle_b);
         let slice = unsafe { std::slice::from_raw_parts(ptr_a, handle_a.len()) };
-        assert_eq!(slice, &first[..], "dropping the second must not free the first");
+        assert_eq!(
+            slice,
+            &first[..],
+            "dropping the second must not free the first"
+        );
     }
 
     /// Serialises the tests that read or write the process-wide playback slot, so one
@@ -854,13 +837,7 @@ mod playback_tests {
 
         let available: std::collections::BTreeSet<String> =
             ["commit"].iter().map(|s| s.to_string()).collect();
-        let selection = || {
-            select(
-                &SoundRequest::Commit,
-                &SoundOverrides::new(),
-                &available,
-            )
-        };
+        let selection = || select(&SoundRequest::Commit, &SoundOverrides::new(), &available);
 
         let first = super::start_buffer(selection(), &silence, 80);
 
@@ -914,8 +891,10 @@ mod tests {
         // spec 19: the commit slot must never fall into the reward chain. Asserted on
         // the SELECTION, not on playback: a test host has no audio device.
         let overrides = SoundOverrides::new();
-        let available: std::collections::BTreeSet<String> =
-            ["commit", "achievement"].iter().map(|s| s.to_string()).collect();
+        let available: std::collections::BTreeSet<String> = ["commit", "achievement"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let selection = select(&SoundRequest::Commit, &overrides, &available);
         assert_eq!(selection.sound, "commit");
     }
@@ -923,8 +902,10 @@ mod tests {
     #[test]
     fn a_rarity_slot_selects_the_reward_sound() {
         let overrides = SoundOverrides::new();
-        let available: std::collections::BTreeSet<String> =
-            ["commit", "achievement"].iter().map(|s| s.to_string()).collect();
+        let available: std::collections::BTreeSet<String> = ["commit", "achievement"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let request = SoundRequest::Reward {
             primary_id: "rarity:epic".to_string(),
             rarity: devchievements_sound::Rarity::Epic,
@@ -943,8 +924,10 @@ mod tests {
         // user's own overrides. If this drifts, the preview lies.
         let mut overrides = SoundOverrides::new();
         overrides.set_commit("custom-commit");
-        let available: std::collections::BTreeSet<String> =
-            ["commit", "custom-commit"].iter().map(|s| s.to_string()).collect();
+        let available: std::collections::BTreeSet<String> = ["commit", "custom-commit"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let selection = select(&SoundRequest::Commit, &overrides, &available);
         assert_eq!(selection.sound, "custom-commit");
         assert_eq!(

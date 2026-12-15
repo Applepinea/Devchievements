@@ -134,6 +134,55 @@ pub struct StatisticsSnapshot {
     pub star_given_count: u32,
     /// Longest run of consecutive active days.
     pub longest_streak_days: u32,
+    /// Valid commits on the triggering event's local day, including it.
+    ///
+    /// For a backfill over existing history this is the best day on record, which is
+    /// what "20 commits in one day" means once the day is over.
+    pub daily_commit_count: u32,
+    /// Distinct repositories with at least one valid commit.
+    pub repositories_with_commits: u32,
+    /// When the triggering commit happened.
+    ///
+    /// `None` for browser activities and for aggregate evaluations: a rule about the
+    /// time of day must be judged on a commit, never on a total.
+    pub commit_moment: Option<CommitMoment>,
+}
+
+/// The calendar and clock facts of one commit.
+///
+/// Derived by the storage adapter from the event's frozen `local_date` and its
+/// instant in the event's own zone (spec 12), so replaying the event always yields
+/// the same moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CommitMoment {
+    /// ISO weekday of the `local_date`: 1 = Monday ... 7 = Sunday.
+    pub weekday: u8,
+    /// Month of the `local_date`, 1-12.
+    pub month: u8,
+    /// Day of month of the `local_date`, 1-31.
+    pub day: u8,
+    /// Minutes since local midnight on the wall clock, if the zone was known.
+    pub local_minute: Option<u16>,
+}
+
+impl CommitMoment {
+    /// Whether the commit's local day is a Saturday or a Sunday.
+    pub fn is_weekend(self) -> bool {
+        self.weekday >= 6
+    }
+
+    /// Whether the wall-clock time falls in `[from, to)`, wrapping past midnight when
+    /// `from > to` (so 22:00-02:00 is one window, not an empty one).
+    pub fn is_between_minutes(self, from: u16, to: u16) -> bool {
+        let Some(minute) = self.local_minute else {
+            return false;
+        };
+        if from <= to {
+            minute >= from && minute < to
+        } else {
+            minute >= from || minute < to
+        }
+    }
 }
 
 /// What a rule requires.
@@ -152,6 +201,28 @@ pub enum RuleCondition {
     RepositoriesCreatedAtLeast(u32),
     /// Stars given at least `n`.
     StarsGivenAtLeast(u32),
+    /// At least `n` valid commits on one local day.
+    DailyCommitsAtLeast(u32),
+    /// Valid commits in at least `n` distinct repositories.
+    RepositoriesWithCommitsAtLeast(u32),
+    /// Issues opened at least `n`.
+    IssuesOpenedAtLeast(u32),
+    /// A commit whose wall-clock time is in `[from, to)` minutes after midnight.
+    CommitBetweenMinutes {
+        /// Start, inclusive, minutes after local midnight.
+        from: u16,
+        /// End, exclusive. Smaller than `from` means the window wraps past midnight.
+        to: u16,
+    },
+    /// A commit whose local day is a Saturday or a Sunday.
+    CommitOnWeekend,
+    /// A commit on a given calendar day of any year.
+    CommitOnMonthDay {
+        /// Month, 1-12.
+        month: u8,
+        /// Day of month, 1-31.
+        day: u8,
+    },
 }
 
 impl RuleCondition {
@@ -161,14 +232,32 @@ impl RuleCondition {
     /// which keeps the two from drifting apart.
     pub fn required_capability(self) -> Capability {
         match self {
-            RuleCondition::CommitsAtLeast(_) | RuleCondition::StreakAtLeast(_) => {
-                Capability::LocalGit
-            }
+            RuleCondition::CommitsAtLeast(_)
+            | RuleCondition::StreakAtLeast(_)
+            | RuleCondition::DailyCommitsAtLeast(_)
+            | RuleCondition::RepositoriesWithCommitsAtLeast(_)
+            | RuleCondition::CommitBetweenMinutes { .. }
+            | RuleCondition::CommitOnWeekend
+            | RuleCondition::CommitOnMonthDay { .. } => Capability::LocalGit,
             RuleCondition::PullRequestsMergedAtLeast(_)
             | RuleCondition::ReleasesAtLeast(_)
             | RuleCondition::RepositoriesCreatedAtLeast(_)
-            | RuleCondition::StarsGivenAtLeast(_) => Capability::BrowserGithub,
+            | RuleCondition::StarsGivenAtLeast(_)
+            | RuleCondition::IssuesOpenedAtLeast(_) => Capability::BrowserGithub,
         }
+    }
+
+    /// Whether the condition is about one commit rather than about a total.
+    ///
+    /// Such a condition has no meaningful progress bar, and an aggregate backfill
+    /// cannot satisfy it: only a commit with a known moment can.
+    pub fn is_per_commit(self) -> bool {
+        matches!(
+            self,
+            RuleCondition::CommitBetweenMinutes { .. }
+                | RuleCondition::CommitOnWeekend
+                | RuleCondition::CommitOnMonthDay { .. }
+        )
     }
 
     /// Evaluate against a snapshot.
@@ -180,10 +269,27 @@ impl RuleCondition {
             RuleCondition::StreakAtLeast(n) => snapshot.longest_streak_days >= n,
             RuleCondition::RepositoriesCreatedAtLeast(n) => snapshot.repository_created_count >= n,
             RuleCondition::StarsGivenAtLeast(n) => snapshot.star_given_count >= n,
+            RuleCondition::DailyCommitsAtLeast(n) => snapshot.daily_commit_count >= n,
+            RuleCondition::RepositoriesWithCommitsAtLeast(n) => {
+                snapshot.repositories_with_commits >= n
+            }
+            RuleCondition::IssuesOpenedAtLeast(n) => snapshot.issue_opened_count >= n,
+            RuleCondition::CommitBetweenMinutes { from, to } => snapshot
+                .commit_moment
+                .is_some_and(|m| m.is_between_minutes(from, to)),
+            RuleCondition::CommitOnWeekend => {
+                snapshot.commit_moment.is_some_and(CommitMoment::is_weekend)
+            }
+            RuleCondition::CommitOnMonthDay { month, day } => snapshot
+                .commit_moment
+                .is_some_and(|m| m.month == month && m.day == day),
         }
     }
 
     /// The current value alongside the requirement, for progress display.
+    ///
+    /// A per-commit condition reports `(1, 1)` once satisfied and `(0, 1)` before:
+    /// there is no partial progress toward "commit at night".
     pub fn progress(self, snapshot: &StatisticsSnapshot) -> (u32, u32) {
         let current = match self {
             RuleCondition::CommitsAtLeast(_) => snapshot.commit_count,
@@ -192,6 +298,12 @@ impl RuleCondition {
             RuleCondition::StreakAtLeast(_) => snapshot.longest_streak_days,
             RuleCondition::RepositoriesCreatedAtLeast(_) => snapshot.repository_created_count,
             RuleCondition::StarsGivenAtLeast(_) => snapshot.star_given_count,
+            RuleCondition::DailyCommitsAtLeast(_) => snapshot.daily_commit_count,
+            RuleCondition::RepositoriesWithCommitsAtLeast(_) => snapshot.repositories_with_commits,
+            RuleCondition::IssuesOpenedAtLeast(_) => snapshot.issue_opened_count,
+            RuleCondition::CommitBetweenMinutes { .. }
+            | RuleCondition::CommitOnWeekend
+            | RuleCondition::CommitOnMonthDay { .. } => u32::from(self.is_satisfied(snapshot)),
         };
         let target = match self {
             RuleCondition::CommitsAtLeast(n)
@@ -199,7 +311,13 @@ impl RuleCondition {
             | RuleCondition::ReleasesAtLeast(n)
             | RuleCondition::StreakAtLeast(n)
             | RuleCondition::RepositoriesCreatedAtLeast(n)
-            | RuleCondition::StarsGivenAtLeast(n) => n,
+            | RuleCondition::StarsGivenAtLeast(n)
+            | RuleCondition::DailyCommitsAtLeast(n)
+            | RuleCondition::RepositoriesWithCommitsAtLeast(n)
+            | RuleCondition::IssuesOpenedAtLeast(n) => n,
+            RuleCondition::CommitBetweenMinutes { .. }
+            | RuleCondition::CommitOnWeekend
+            | RuleCondition::CommitOnMonthDay { .. } => 1,
         };
         (current, target)
     }
@@ -500,8 +618,165 @@ pub fn builtin_achievements() -> Vec<Achievement> {
             Rarity::Legendary,
             true,
         ),
+        // ---- catalogue version 2 (ADR-0023) ----
+        //
+        // Tiers in the style of GitHub's profile badges, playful and partly hidden in
+        // the style of game achievements, and every one of them judged on a number this
+        // product actually records. Nothing here needs data that is not captured: no
+        // reviews, no co-authors, no stars received.
+        make(
+            "commits_500",
+            "Half a Thousand",
+            "Reach 500 commits.",
+            RuleCondition::CommitsAtLeast(500),
+            Rarity::Epic,
+            false,
+        ),
+        make(
+            "legendary_day",
+            "Legendary Day",
+            "Make 20 commits in a single day.",
+            RuleCondition::DailyCommitsAtLeast(20),
+            Rarity::Epic,
+            false,
+        ),
+        make(
+            "marathon_day",
+            "Commit Marathon",
+            "Make 50 commits in a single day. Did you even sleep?",
+            RuleCondition::DailyCommitsAtLeast(50),
+            Rarity::Legendary,
+            true,
+        ),
+        make(
+            "streak_3",
+            "Warming Up",
+            "Stay active for 3 days in a row.",
+            RuleCondition::StreakAtLeast(3),
+            Rarity::Common,
+            false,
+        ),
+        make(
+            "streak_100",
+            "Hundred Days of Code",
+            "Stay active for 100 days in a row.",
+            RuleCondition::StreakAtLeast(100),
+            Rarity::Legendary,
+            false,
+        ),
+        make(
+            "repositories_3",
+            "Juggler",
+            "Commit to 3 different repositories.",
+            RuleCondition::RepositoriesWithCommitsAtLeast(3),
+            Rarity::Uncommon,
+            false,
+        ),
+        make(
+            "repositories_10",
+            "Fleet Captain",
+            "Commit to 10 different repositories.",
+            RuleCondition::RepositoriesWithCommitsAtLeast(10),
+            Rarity::Rare,
+            false,
+        ),
+        make(
+            "night_owl",
+            "Night Owl",
+            "Commit between midnight and 5 a.m.",
+            RuleCondition::CommitBetweenMinutes {
+                from: 0,
+                to: 5 * 60,
+            },
+            Rarity::Uncommon,
+            true,
+        ),
+        make(
+            "early_bird",
+            "Early Bird",
+            "Commit between 5 a.m. and 7 a.m.",
+            RuleCondition::CommitBetweenMinutes {
+                from: 5 * 60,
+                to: 7 * 60,
+            },
+            Rarity::Uncommon,
+            true,
+        ),
+        make(
+            "weekend_warrior",
+            "Weekend Warrior",
+            "Commit on a Saturday or a Sunday.",
+            RuleCondition::CommitOnWeekend,
+            Rarity::Common,
+            false,
+        ),
+        make(
+            "new_year_commit",
+            "Fresh Start",
+            "Commit on New Year's Day.",
+            RuleCondition::CommitOnMonthDay { month: 1, day: 1 },
+            Rarity::Rare,
+            true,
+        ),
+        make(
+            "prs_merged_10",
+            "Team Player",
+            "Get 10 pull requests merged.",
+            RuleCondition::PullRequestsMergedAtLeast(10),
+            Rarity::Rare,
+            false,
+        ),
+        make(
+            "prs_merged_50",
+            "Merge Master",
+            "Get 50 pull requests merged.",
+            RuleCondition::PullRequestsMergedAtLeast(50),
+            Rarity::Epic,
+            false,
+        ),
+        make(
+            "releases_10",
+            "Release Veteran",
+            "Publish 10 releases.",
+            RuleCondition::ReleasesAtLeast(10),
+            Rarity::Rare,
+            false,
+        ),
+        make(
+            "first_issue",
+            "Bug Reporter",
+            "Open your first issue.",
+            RuleCondition::IssuesOpenedAtLeast(1),
+            Rarity::Common,
+            false,
+        ),
+        make(
+            "first_repository",
+            "Hello, World",
+            "Create your first repository.",
+            RuleCondition::RepositoriesCreatedAtLeast(1),
+            Rarity::Common,
+            false,
+        ),
+        make(
+            "stars_given_10",
+            "Stargazer",
+            "Star 10 repositories.",
+            RuleCondition::StarsGivenAtLeast(10),
+            Rarity::Uncommon,
+            false,
+        ),
     ]
 }
+
+/// Version of the built-in catalogue.
+///
+/// Bumped whenever a built-in is added. The storage layer records the version it last
+/// evaluated history against and, when this number is higher, judges the existing
+/// event store once more -- silently, as a backfill (spec 13.3 `full_history`,
+/// 13.4) -- so a user upgrading with 40 days of history does not have to wait for
+/// their next commit, and is never told "just unlocked" about something old.
+pub const CATALOGUE_VERSION: u32 = 2;
 
 /// Achievements that may fire more than once (spec 13.2).
 ///
@@ -648,6 +923,23 @@ mod tests {
             RuleCondition::RepositoriesCreatedAtLeast(1).required_capability(),
             Capability::BrowserGithub
         );
+        assert_eq!(
+            RuleCondition::IssuesOpenedAtLeast(1).required_capability(),
+            Capability::BrowserGithub
+        );
+        for local in [
+            RuleCondition::DailyCommitsAtLeast(20),
+            RuleCondition::RepositoriesWithCommitsAtLeast(3),
+            RuleCondition::CommitOnWeekend,
+            RuleCondition::CommitBetweenMinutes { from: 0, to: 300 },
+            RuleCondition::CommitOnMonthDay { month: 1, day: 1 },
+        ] {
+            assert_eq!(
+                local.required_capability(),
+                Capability::LocalGit,
+                "{local:?}"
+            );
+        }
     }
 
     #[test]
@@ -738,7 +1030,166 @@ mod tests {
             .filter(|a| a.hidden)
             .map(|a| a.achievement_id)
             .collect();
-        assert_eq!(hidden, vec!["streak_365".to_string()]);
+        assert_eq!(
+            hidden,
+            vec![
+                "streak_365".to_string(),
+                "marathon_day".to_string(),
+                "night_owl".to_string(),
+                "early_bird".to_string(),
+                "new_year_commit".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_built_in_has_a_chinese_name_in_the_ui() {
+        // The UI translates by id (apps/desktop/src/achievement-text.ts). A new
+        // built-in without an entry would show English in a Chinese window, which looks
+        // like a bug rather than a missing string, so the omission fails here.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src/achievement-text.ts");
+        let text = std::fs::read_to_string(&path).expect("the UI translation file exists");
+        for a in builtin_achievements()
+            .into_iter()
+            .chain(builtin_repeatable_achievements())
+        {
+            let key = format!("  {}: {{ name: ", a.achievement_id);
+            assert!(
+                text.contains(&key),
+                "{} has no entry in achievement-text.ts",
+                a.achievement_id
+            );
+        }
+    }
+
+    #[test]
+    fn built_in_ids_are_unique() {
+        let mut ids: Vec<String> = builtin_achievements()
+            .into_iter()
+            .chain(builtin_repeatable_achievements())
+            .map(|a| a.achievement_id)
+            .collect();
+        let before = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), before, "an id may name only one achievement");
+    }
+
+    #[test]
+    fn the_first_nine_built_ins_keep_their_ids_and_rules() {
+        // Unlocks are stored by id. Renumbering or editing these would orphan or
+        // re-judge achievements users already hold (spec 13.3).
+        let first: Vec<(String, RuleCondition)> = builtin_achievements()
+            .into_iter()
+            .take(9)
+            .map(|a| (a.achievement_id, a.condition))
+            .collect();
+        assert_eq!(
+            first,
+            vec![
+                ("first_commit".to_string(), RuleCondition::CommitsAtLeast(1)),
+                ("commits_10".to_string(), RuleCondition::CommitsAtLeast(10)),
+                (
+                    "commits_100".to_string(),
+                    RuleCondition::CommitsAtLeast(100)
+                ),
+                (
+                    "commits_1000".to_string(),
+                    RuleCondition::CommitsAtLeast(1000)
+                ),
+                (
+                    "first_release".to_string(),
+                    RuleCondition::ReleasesAtLeast(1)
+                ),
+                (
+                    "first_pr_merged".to_string(),
+                    RuleCondition::PullRequestsMergedAtLeast(1)
+                ),
+                ("streak_7".to_string(), RuleCondition::StreakAtLeast(7)),
+                ("streak_30".to_string(), RuleCondition::StreakAtLeast(30)),
+                ("streak_365".to_string(), RuleCondition::StreakAtLeast(365)),
+            ]
+        );
+    }
+
+    #[test]
+    fn legendary_day_is_twenty_commits_whatever_the_daily_table_says() {
+        // Spec 13.3, its own example: the built-in Legendary Day is 20 valid commits
+        // even if the user lowers the daily Legendary threshold to 15.
+        let legendary = builtin_achievements()
+            .into_iter()
+            .find(|a| a.achievement_id == "legendary_day")
+            .expect("legendary_day exists");
+        assert_eq!(legendary.condition, RuleCondition::DailyCommitsAtLeast(20));
+        assert_eq!(legendary.statistics_profile, StatisticsProfile::Official);
+    }
+
+    #[test]
+    fn a_moment_rule_needs_a_commit_with_a_moment() {
+        let night = RuleCondition::CommitBetweenMinutes { from: 0, to: 300 };
+        let mut s = snap();
+        assert!(!night.is_satisfied(&s), "an aggregate has no time of day");
+        s.commit_moment = Some(CommitMoment {
+            weekday: 3,
+            month: 5,
+            day: 4,
+            local_minute: Some(150),
+        });
+        assert!(night.is_satisfied(&s));
+        s.commit_moment = Some(CommitMoment {
+            local_minute: Some(300),
+            ..s.commit_moment.unwrap_or_default()
+        });
+        assert!(
+            !night.is_satisfied(&s),
+            "the end of the window is exclusive"
+        );
+    }
+
+    #[test]
+    fn a_window_that_wraps_midnight_covers_both_sides() {
+        let moment = |minute| CommitMoment {
+            weekday: 1,
+            month: 1,
+            day: 2,
+            local_minute: Some(minute),
+        };
+        assert!(moment(23 * 60).is_between_minutes(22 * 60, 2 * 60));
+        assert!(moment(60).is_between_minutes(22 * 60, 2 * 60));
+        assert!(!moment(12 * 60).is_between_minutes(22 * 60, 2 * 60));
+    }
+
+    #[test]
+    fn weekend_and_calendar_rules_read_the_local_day() {
+        let mut s = snap();
+        s.commit_moment = Some(CommitMoment {
+            weekday: 6,
+            month: 1,
+            day: 1,
+            local_minute: None,
+        });
+        assert!(RuleCondition::CommitOnWeekend.is_satisfied(&s));
+        assert!(RuleCondition::CommitOnMonthDay { month: 1, day: 1 }.is_satisfied(&s));
+        assert!(!RuleCondition::CommitOnMonthDay { month: 1, day: 2 }.is_satisfied(&s));
+        s.commit_moment = Some(CommitMoment {
+            weekday: 5,
+            ..s.commit_moment.unwrap_or_default()
+        });
+        assert!(!RuleCondition::CommitOnWeekend.is_satisfied(&s));
+    }
+
+    #[test]
+    fn per_commit_conditions_report_all_or_nothing_progress() {
+        let mut s = snap();
+        assert_eq!(RuleCondition::CommitOnWeekend.progress(&s), (0, 1));
+        s.commit_moment = Some(CommitMoment {
+            weekday: 7,
+            month: 3,
+            day: 3,
+            local_minute: None,
+        });
+        assert_eq!(RuleCondition::CommitOnWeekend.progress(&s), (1, 1));
     }
 
     #[test]

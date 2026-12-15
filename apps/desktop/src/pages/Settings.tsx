@@ -855,11 +855,105 @@ export default function Settings() {
       <h3>{t("Timezone")}</h3>
       <input
         value={settings.timezone ?? ""}
-        placeholder="Asia/Taipei"
+        placeholder={settings.effectiveTimezone}
         onChange={(e) => update({ timezone: e.target.value || null })}
       />
       <p className="muted">
-        {t("Decides which day a commit belongs to. Empty means the system zone.")}
+        {t("Decides which day a commit belongs to. Empty means the system zone.")}{" "}
+        {tf("In use now: {zone}", { zone: settings.effectiveTimezone })}
+      </p>
+
+      <h3>{t("Day starts at")}</h3>
+      <select
+        value={settings.dayStartMinutes}
+        onChange={(e) => update({ dayStartMinutes: Number(e.target.value) })}
+        data-testid="day-start"
+      >
+        {[0, 60, 120, 180, 240, 300, 360].map((minutes) => (
+          <option key={minutes} value={minutes}>
+            {String(minutes / 60).padStart(2, "0") + ":00"}
+          </option>
+        ))}
+      </select>
+      <p className="muted">
+        {t("With 04:00, a commit at 02:30 counts for the day before: late nights stay on the day you were working. Applies to new commits; earlier ones keep the day they were recorded with.")}
+      </p>
+
+      <h3>{t("Daily rank thresholds")}</h3>
+      <label className="row">
+        <input
+          type="checkbox"
+          checked={settings.dailyRankThresholds !== null}
+          onChange={(e) =>
+            update({ dailyRankThresholds: e.target.checked ? [2, 5, 10, 20] : null })
+          }
+        />
+        <span>{t("Use my own thresholds")}</span>
+      </label>
+      {settings.dailyRankThresholds ? (
+        <div className="row" data-testid="rank-thresholds">
+          {(["Uncommon", "Rare", "Epic", "Legendary"] as const).map((rank, index) => (
+            <label key={rank} className="field">
+              <span>{t(rank)}</span>
+              <input
+                type="number"
+                min={2}
+                value={settings.dailyRankThresholds?.[index] ?? 0}
+                onChange={(e) => {
+                  const next = [...(settings.dailyRankThresholds ?? [2, 5, 10, 20])];
+                  next[index] = Math.max(2, Math.floor(Number(e.target.value)));
+                  update({ dailyRankThresholds: next });
+                }}
+              />
+            </label>
+          ))}
+        </div>
+      ) : null}
+      <p className="muted">
+        {t("Common is always the first commit of the day; each rank must need more commits than the one below it. Only the daily rank changes: built-in achievements such as Legendary Day keep their fixed numbers.")}
+      </p>
+
+      <h3>{t("Late arrivals")}</h3>
+      <div className="row">
+        <label className="field">
+          <span>{t("Celebrate if at most (minutes old)")}</span>
+          <input
+            type="number"
+            min={1}
+            max={120}
+            value={settings.digest.freshMinutes}
+            onChange={(e) =>
+              update({
+                digest: { ...settings.digest, freshMinutes: Math.floor(Number(e.target.value)) },
+              })
+            }
+          />
+        </label>
+        <label className="field">
+          <span>{t("Summarise if at most (hours old)")}</span>
+          <input
+            type="number"
+            min={1}
+            max={168}
+            value={settings.digest.digestHours}
+            onChange={(e) =>
+              update({
+                digest: { ...settings.digest, digestHours: Math.floor(Number(e.target.value)) },
+              })
+            }
+          />
+        </label>
+      </div>
+      <label className="row">
+        <input
+          type="checkbox"
+          checked={settings.digest.window}
+          onChange={(e) => update({ digest: { ...settings.digest, window: e.target.checked } })}
+        />
+        <span>{t("Show the summary in a small window, not only in the tray tooltip")}</span>
+      </label>
+      <p className="muted">
+        {t("Commits recorded while the app was closed arrive late. Fresh ones are celebrated, older ones are summarised once, and anything older still only updates the numbers. The summary never plays a sound.")}
       </p>
 
       <h3>{t("Data")}</h3>

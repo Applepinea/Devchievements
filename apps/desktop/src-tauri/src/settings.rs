@@ -126,6 +126,22 @@ pub struct Settings {
     /// build degrades to "follow the system" instead of failing the whole file.
     #[serde(default = "default_language", rename = "language")]
     pub language: String,
+    /// Day boundary in minutes after local midnight (spec 12): 240 makes a commit at
+    /// 02:30 count for the day before. Applies to new events only.
+    #[serde(default, rename = "dayStartMinutes")]
+    pub day_start_minutes: u16,
+    /// The user's daily-rank minimums for Uncommon, Rare, Epic and Legendary
+    /// (spec 14.2); absent means the official table. Built-in achievements never
+    /// read it (spec 13.3).
+    #[serde(
+        default,
+        rename = "dailyRankThresholds",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub daily_rank_thresholds: Option<Vec<u32>>,
+    /// How events that arrive late are presented (spec 16.3).
+    #[serde(default)]
+    pub digest: devchievements_config::DigestPreferences,
 }
 
 fn default_true() -> bool {
@@ -175,7 +191,9 @@ fn copy_aside(path: &std::path::Path, contents: &str) -> Option<std::path::PathB
             .unwrap_or_else(|| "settings.json".to_string())
     );
     let destination = path.with_file_name(name);
-    std::fs::write(&destination, contents).ok().map(|()| destination)
+    std::fs::write(&destination, contents)
+        .ok()
+        .map(|()| destination)
 }
 
 impl Default for Settings {
@@ -197,6 +215,9 @@ impl Default for Settings {
             start_hidden: true,
             start_with_windows: false,
             language: default_language(),
+            day_start_minutes: 0,
+            daily_rank_thresholds: None,
+            digest: devchievements_config::DigestPreferences::default(),
         }
     }
 }
@@ -239,12 +260,20 @@ impl LoadReport {
             ));
         }
         if self.unreadable {
-            parts.push("the settings file was not valid JSON, so only defaults were kept".to_string());
+            parts.push(
+                "the settings file was not valid JSON, so only defaults were kept".to_string(),
+            );
         }
         if let Some(path) = &self.backup_path {
-            parts.push(format!("the unreadable file was saved as {}", path.display()));
+            parts.push(format!(
+                "the unreadable file was saved as {}",
+                path.display()
+            ));
         }
-        Some(format!("Settings were partly unreadable: {}", parts.join("; ")))
+        Some(format!(
+            "Settings were partly unreadable: {}",
+            parts.join("; ")
+        ))
     }
 }
 
@@ -318,10 +347,16 @@ impl Settings {
         read_field!("startHidden", settings.start_hidden);
         read_field!("startWithWindows", settings.start_with_windows);
         read_field!("language", settings.language);
+        read_field!("dayStartMinutes", settings.day_start_minutes);
+        read_field!("dailyRankThresholds", settings.daily_rank_thresholds);
+        read_field!("digest", settings.digest);
         read_field!("schemaVersion", settings.schema_version);
 
         settings.volume = settings.volume.min(100);
         settings.language = normalize_language(&settings.language);
+        settings.day_start_minutes = settings
+            .day_start_minutes
+            .min(devchievements_core::timezone::MAX_DAY_START_MINUTES);
 
         if !report.dropped_fields.is_empty() {
             // Also keep the original of a partially-readable file: the fields that
@@ -381,6 +416,9 @@ impl Settings {
             start_hidden: self.start_hidden,
             start_with_windows: self.start_with_windows,
             language: self.language.clone(),
+            day_start_minutes: self.day_start_minutes,
+            daily_rank_thresholds: self.daily_rank_thresholds.clone(),
+            digest: self.digest,
         }
     }
 
@@ -403,9 +441,30 @@ impl Settings {
         self.start_hidden = document.start_hidden;
         self.start_with_windows = document.start_with_windows;
         self.language = normalize_language(&document.language);
+        self.day_start_minutes = document
+            .day_start_minutes
+            .min(devchievements_core::timezone::MAX_DAY_START_MINUTES);
+        self.daily_rank_thresholds = document.daily_rank_thresholds;
+        self.digest = document.digest;
     }
 }
 
+impl Settings {
+    /// The zone new events are dated in: the one the user chose, else the system's
+    /// (spec 12). Every path that computes a `local_date` must use this one answer,
+    /// or the dashboard and the database disagree about what "today" is.
+    pub fn effective_timezone(&self) -> String {
+        devchievements_companion_core::effective_timezone(self.timezone.as_deref())
+    }
+
+    /// The daily-rank table in force (spec 14.2).
+    pub fn rank_table(&self) -> devchievements_daily_rank::DailyRankThresholds {
+        self.daily_rank_thresholds
+            .as_deref()
+            .and_then(devchievements_companion_core::thresholds_from_minimums)
+            .unwrap_or_else(devchievements_daily_rank::DailyRankThresholds::official)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -418,7 +477,8 @@ mod tests {
 
     impl Scratch {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("devch-settings-{name}-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("devch-settings-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("scratch");
             Scratch(dir)
@@ -458,7 +518,11 @@ mod tests {
             vec!["me@example.com".to_string()],
             "the identity must survive a broken popup block"
         );
-        assert_eq!(settings.github_logins.len(), 1, "and so must the login mapping");
+        assert_eq!(
+            settings.github_logins.len(),
+            1,
+            "and so must the login mapping"
+        );
         assert_eq!(
             settings.popup,
             devchievements_themes::PopupStyle::default(),
@@ -466,14 +530,20 @@ mod tests {
         );
         assert_eq!(report.dropped_fields, vec!["popup".to_string()]);
         assert!(!report.is_clean());
-        assert!(report.message().is_some(), "the page needs something to show");
+        assert!(
+            report.message().is_some(),
+            "the page needs something to show"
+        );
     }
 
     #[test]
     fn a_partial_file_is_backed_up_before_anything_is_dropped() {
         let scratch = Scratch::new("backup");
-        std::fs::write(scratch.file(), r#"{"emails":["me@example.com"],"volume":9999}"#)
-            .expect("write");
+        std::fs::write(
+            scratch.file(),
+            r#"{"emails":["me@example.com"],"volume":9999}"#,
+        )
+        .expect("write");
 
         let (settings, report) = Settings::load_with_report(&scratch.file());
 
@@ -496,7 +566,10 @@ mod tests {
         let (settings, report) = Settings::load_with_report(&scratch.file());
 
         assert!(settings.emails.is_empty());
-        assert!(report.unreadable, "the report must say the file was unusable");
+        assert!(
+            report.unreadable,
+            "the report must say the file was unusable"
+        );
         let backup = report.backup_path.expect("a copy of the original");
         assert_eq!(
             std::fs::read_to_string(&backup).unwrap(),
@@ -577,5 +650,54 @@ mod tests {
         let (settings, _) = Settings::load_with_report(&scratch.file());
         assert_eq!(settings.language, "system");
     }
-}
 
+    #[test]
+    fn date_rank_and_digest_preferences_round_trip() {
+        let scratch = Scratch::new("prefs");
+        let mut settings = Settings {
+            day_start_minutes: 240,
+            daily_rank_thresholds: Some(vec![3, 6, 12, 25]),
+            ..Settings::default()
+        };
+        settings.digest.window = true;
+        settings.digest.fresh_minutes = 30;
+        settings.save(&scratch.file()).expect("save");
+
+        let (loaded, report) = Settings::load_with_report(&scratch.file());
+        assert!(report.is_clean(), "{:?}", report);
+        assert_eq!(loaded.day_start_minutes, 240);
+        assert_eq!(loaded.daily_rank_thresholds, Some(vec![3, 6, 12, 25]));
+        assert!(loaded.digest.window);
+        assert_eq!(loaded.digest.fresh_minutes, 30);
+        assert_eq!(
+            loaded.digest.digest_hours, 24,
+            "an unset field keeps its default"
+        );
+        assert_eq!(
+            loaded.rank_table().rank_for(3),
+            Some(devchievements_daily_rank::DailyRank::Uncommon)
+        );
+    }
+
+    #[test]
+    fn a_day_start_past_noon_is_clamped_and_a_bad_table_falls_back() {
+        let scratch = Scratch::new("prefs-bad");
+        std::fs::write(
+            scratch.file(),
+            r#"{"emails":["me@example.com"],"dayStartMinutes":900,"dailyRankThresholds":[9,4,10,20]}"#,
+        )
+        .expect("write");
+        let loaded = Settings::load(&scratch.file());
+        assert_eq!(loaded.emails, vec!["me@example.com".to_string()]);
+        assert_eq!(
+            loaded.day_start_minutes,
+            devchievements_core::timezone::MAX_DAY_START_MINUTES
+        );
+        // A table that does not climb is kept as written (the page shows it) but the
+        // companion uses the official one rather than guessing an order.
+        assert_eq!(
+            loaded.rank_table(),
+            devchievements_daily_rank::DailyRankThresholds::official()
+        );
+    }
+}
