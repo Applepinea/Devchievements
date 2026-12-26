@@ -23,15 +23,12 @@
 
 name: Release
 
+# Both triggers end in a draft: a person reads it and presses publish. A manual run
+# starts from a branch, so its tag is derived from the version (see the version job).
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      draft:
-        description: "Create the release as a draft"
-        type: boolean
-        default: true
 
 permissions:
   contents: write
@@ -41,8 +38,31 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # First and on its own, so a tag that does not match the version fails in seconds
+  # instead of after a full Windows build.
+  version:
+    name: Version and tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Without this a manual run would use github.ref_name as the tag and create a
+      # release called "main".
+      - name: Check the version and derive the tag
+        id: version
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            node scripts/check-version.mjs "$GITHUB_REF_NAME"
+          else
+            node scripts/check-version.mjs
+          fi
+
   verify:
     name: Verify (fmt, clippy, test, build, extension)
+    needs: version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,13 +91,6 @@ jobs:
       - name: Build wasm core
         run: cargo build -p devchievements-core --target wasm32-unknown-unknown --release
 
-      # The desktop app is a separate cargo project (it needs MSVC, the workspace
-      # builds with GNU locally), so its tests are its own step. This is where the
-      # updater safety net and the pubkey/endpoints drift check run.
-      - name: Test desktop app
-        working-directory: apps/desktop/src-tauri
-        run: cargo test
-
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -85,7 +98,7 @@ jobs:
           cache: pnpm
 
       - name: Install node dependencies
-        run: pnpm install --no-frozen-lockfile
+        run: pnpm install --frozen-lockfile
 
       - name: Prepare WXT types
         run: pnpm --filter @devchievements/extension exec wxt prepare
@@ -93,12 +106,31 @@ jobs:
       - name: Typecheck
         run: pnpm -r --if-present typecheck
 
+      - name: Test extension
+        run: pnpm --filter @devchievements/extension test
+
       - name: Build extension
         run: pnpm --filter @devchievements/extension build
 
+      # Tauri reads both of these while compiling, for tests too: the UI from
+      # frontendDist and the helper from bundle.resources. Without them the test step
+      # below fails before a single test runs.
+      - name: Build desktop UI
+        run: pnpm --filter @devchievements/desktop build
+
+      - name: Build the git helper
+        run: cargo build --release -p devchievements-helper
+
+      # The desktop app is a separate cargo project (it needs MSVC, the workspace
+      # builds with GNU locally), so its tests are its own step. This is where the
+      # updater safety net and the pubkey/endpoints drift check run.
+      - name: Test desktop app
+        working-directory: apps/desktop/src-tauri
+        run: cargo test
+
   windows:
     name: Windows installer
-    needs: verify
+    needs: [version, verify]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -118,7 +150,7 @@ jobs:
           cache: pnpm
 
       - name: Install node dependencies
-        run: pnpm install --no-frozen-lockfile
+        run: pnpm install --frozen-lockfile
 
       # tauri build embeds the UI at compile time, so it has to exist first.
       - name: Build desktop UI
@@ -140,8 +172,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/desktop/src-tauri
-          tagName: ${{ github.ref_name }}
-          releaseName: "Devchievements ${{ github.ref_name }}"
+          tagName: ${{ needs.version.outputs.tag }}
+          releaseName: "Devchievements ${{ needs.version.outputs.tag }}"
           releaseBody: |
             Not Authenticode-signed: Windows SmartScreen will warn until a code signing
             certificate is configured (spec 40.4). Update artifacts are signed

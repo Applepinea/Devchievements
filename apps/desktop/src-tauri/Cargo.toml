@@ -1,6 +1,6 @@
 [package]
 name = "devchievements-desktop"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Devchievements Companion: Tauri 2 desktop shell over the companion core."
 

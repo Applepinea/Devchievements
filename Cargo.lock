@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-achievements"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-assets"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "devchievements-privacy",
  "serde",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-companion-core"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "devchievements-achievements",
  "devchievements-core",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-companion-headless"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "async-std",
  "devchievements-companion-core",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-config"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "devchievements-achievements",
  "devchievements-filters",
@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-core"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "devchievements-achievements",
  "devchievements-daily-rank",
@@ -499,14 +499,14 @@ dependencies = [
 
 [[package]]
 name = "devchievements-daily-rank"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "devchievements-events"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-filters"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "devchievements-events",
  "serde",
@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-git-hooks"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "devchievements-core",
  "devchievements-events",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-golden-tests"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "devchievements-achievements",
  "devchievements-core",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-helper"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "devchievements-git-hooks",
  "serde_json",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-native-host"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "devchievements-git-hooks",
  "serde_json",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-notifications"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "devchievements-achievements",
  "serde",
@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-platform"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -576,14 +576,14 @@ dependencies = [
 
 [[package]]
 name = "devchievements-privacy"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "devchievements-property-tests"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "devchievements-achievements",
  "devchievements-core",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-sound"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-storage"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "devchievements-core",
  "devchievements-daily-rank",
@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "devchievements-themes"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",

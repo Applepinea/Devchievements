@@ -1,9 +1,9 @@
 {
   "name": "@devchievements/extension",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Devchievements browser extension (Phase 0 scaffold: MV3 build proof only)",
+  "description": "Devchievements browser extension: detects GitHub activity and hands it to the desktop app",
   "scripts": {
     "dev": "wxt",
     "build": "wxt build",

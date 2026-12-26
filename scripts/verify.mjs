@@ -10,7 +10,7 @@
  * processes cannot use pipes). Encoding the correct invocations once means nobody
  * has to rediscover them, and STATUS.md can cite one reproducible command.
  *
- * It runs, in order: fmt check, clippy, workspace tests, workspace build, wasm
+ * It runs, in order: version agreement, fmt check, clippy, workspace tests, workspace build, wasm
  * build, and the extension build. Every step's tail is printed; a machine-readable
  * summary is written to .verify/summary.json.
  *
@@ -98,6 +98,9 @@ function main() {
     console.error("run scripts/install-toolchain.ps1 first");
     process.exit(2);
   }
+
+  // Milliseconds, and a wrong version is the one mistake nothing below would notice.
+  step("version", process.execPath, [path.join("scripts", "check-version.mjs")]);
 
   // 1. Rust
   step("fmt", cargo, ["fmt", "--all", "--", "--check"]);

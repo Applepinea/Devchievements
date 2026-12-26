@@ -93,12 +93,13 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - name: Check that every version agrees
+        run: node scripts/check-version.mjs
+
       - name: Install
-        # Not frozen: the development host cannot reach the npm registry, so the
-        # lockfile cannot be regenerated there. CI stays honest by installing what
-        # the manifests ask for and failing on the checks below; restoring
-        # --frozen-lockfile is tracked as a follow-up, not silently dropped.
-        run: pnpm install --no-frozen-lockfile
+        # Frozen: CI and the release build install exactly what was tested. A manifest
+        # change without a regenerated lockfile fails here, which is the point.
+        run: pnpm install --frozen-lockfile
 
       - name: Prepare WXT types
         # tsconfig extends .wxt/tsconfig.json, which is generated. The package has a
@@ -108,6 +109,12 @@ jobs:
 
       - name: Typecheck
         run: pnpm -r --if-present typecheck
+
+      - name: Check translations
+        run: node scripts/check-i18n.mjs
+
+      - name: Test extension
+        run: pnpm --filter @devchievements/extension test
 
       - name: Build extension
         run: pnpm --filter @devchievements/extension build
