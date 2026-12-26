@@ -42,6 +42,7 @@ impl Fixture {
             self.pool.clone(),
             CompanionConfig::new(&self.spool, "Asia/Taipei"),
         )
+        .with_clock(now_ms)
     }
 
     fn cleanup(&self) {
@@ -75,11 +76,12 @@ fn push_record(spool_dir: &Path, event_id: &str, sha: &str, occurred_ms: i64, pa
     spool.append(event_id, &payload).expect("append");
 }
 
+/// Wednesday 2026-12-16, 12:00 in Asia/Taipei.
+///
+/// Fixed because the hour and weekday unlock achievements of their own: with the real
+/// clock these tests failed whenever they ran between 00:00 and 05:00 Taipei time.
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    1_797_393_600_000
 }
 
 #[tokio::test]
@@ -304,7 +306,8 @@ async fn statistics_survive_a_companion_restart() {
     let companion = Companion::new(
         reopened.clone(),
         CompanionConfig::new(&fx.spool, "Asia/Taipei"),
-    );
+    )
+    .with_clock(now_ms);
     let after = companion
         .statistics("local:C:/repos/demo/.git")
         .await

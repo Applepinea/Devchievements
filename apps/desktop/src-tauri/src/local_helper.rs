@@ -106,11 +106,12 @@ mod tests {
 
     #[test]
     fn the_managed_helper_lives_under_the_data_directory() {
-        let dir = Path::new(r"C:\data\devchievements");
-        assert_eq!(
-            managed_helper(dir),
-            Path::new(r"C:\data\devchievements\bin\devch-helper.exe")
-        );
+        // Joined rather than spelled out: `\` separates components only on Windows, and
+        // what matters is that the helper sits in `bin` directly under the data directory.
+        let dir = Path::new("data").join("devchievements");
+        let helper = managed_helper(&dir);
+        assert_eq!(helper, dir.join("bin").join("devch-helper.exe"));
+        assert_eq!(helper.parent().and_then(Path::parent), Some(dir.as_path()));
     }
 
     #[test]

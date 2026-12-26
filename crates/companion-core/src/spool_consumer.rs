@@ -160,12 +160,27 @@ pub struct DrainReport {
 pub struct Companion {
     pool: SqlitePool,
     config: CompanionConfig,
+    /// Where "now" comes from; see [`Companion::with_clock`].
+    clock: fn() -> i64,
 }
 
 impl Companion {
     /// Open a Companion over an existing pool and configuration.
     pub fn new(pool: SqlitePool, config: CompanionConfig) -> Self {
-        Companion { pool, config }
+        Companion {
+            pool,
+            config,
+            clock: now_millis,
+        }
+    }
+
+    /// Replace the system clock.
+    ///
+    /// Freshness and the time-of-day achievements both depend on when a commit
+    /// happens, so a caller that needs a repeatable result has to pin the moment.
+    pub fn with_clock(mut self, clock: fn() -> i64) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The pool, for diagnostics and for the UI layer.
@@ -281,7 +296,7 @@ impl Companion {
         };
 
         let occurred = event.occurred_at;
-        let age = (now_millis() - occurred).max(0);
+        let age = ((self.clock)() - occurred).max(0);
         // Spec 16.3: age decides presentation, not whether the event counts.
         let fresh = freshness_action_with(age, self.config.freshness);
 
@@ -309,7 +324,7 @@ impl Companion {
             }
         };
 
-        let clock = SystemClock;
+        let clock = InjectedClock(self.clock);
         let tz = BundledTimezoneProvider::new();
         let mut ids = UuidishIds::new();
         let cfg = StaticConfig {
@@ -350,7 +365,7 @@ impl Companion {
             &self.pool,
             &event,
             &facts,
-            now_millis(),
+            (self.clock)(),
             identity,
             &ctx,
             policy,
@@ -408,7 +423,7 @@ impl Companion {
             login,
             event.canonical_repository_id.as_str(),
             raw,
-            now_millis(),
+            (self.clock)(),
         )
         .await;
     }
@@ -422,7 +437,7 @@ impl Companion {
         match payload.get("kind").and_then(|k| k.as_str()) {
             Some("browser_github") => {
                 let report = devchievements_git_hooks::browser_event::parse(payload)?;
-                let clock = SystemClock;
+                let clock = InjectedClock(self.clock);
                 let tz = BundledTimezoneProvider::new();
                 let mut ids = UuidishIds::new();
                 let cfg = StaticConfig { thresholds: None };
@@ -504,7 +519,7 @@ impl Companion {
             commit_sha: Some(commit_sha.to_string()),
             occurred_at: occurred_ms,
             observed_at: occurred_ms,
-            received_at: now_millis(),
+            received_at: (self.clock)(),
             local_date: LocalDate::new(local_date)?,
             timezone: self.config.timezone.clone(),
             date_policy: self.config.day_start_minutes,
@@ -550,10 +565,10 @@ fn now_millis() -> i64 {
 // Minimal injected dependencies for the headless loop. Deterministic ids are not
 // required here because event ids come from the Hook, not from the Engine.
 #[derive(Debug)]
-struct SystemClock;
-impl devchievements_core::ClockProvider for SystemClock {
+struct InjectedClock(fn() -> i64);
+impl devchievements_core::ClockProvider for InjectedClock {
     fn now_unix_millis(&self) -> i64 {
-        now_millis()
+        (self.0)()
     }
 }
 
