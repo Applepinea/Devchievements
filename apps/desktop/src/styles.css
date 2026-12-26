@@ -132,6 +132,15 @@ button:disabled { opacity: .6; cursor: default; }
 
 .row.spread { justify-content: space-between; }
 
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible {
+  outline: 2px solid #8ab0ff;
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-line { animation: none; }
+}
+
 /* Two columns when there is room, one when there is not, so the statistics stay
    readable in a narrow window instead of colliding. */
 .stats {
@@ -145,11 +154,15 @@ button:disabled { opacity: .6; cursor: default; }
 .stats dd { margin: 0; }
 
 .grid { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px; }
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; opacity: .62; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+/* Locked cards are dimmed by title colour, not by opacity: fading the whole card took the
+   small print below a readable contrast. */
+.card:not(.unlocked) strong { color: var(--muted); }
+.card strong { min-width: 0; overflow-wrap: anywhere; }
 .card.unlocked { opacity: 1; border-color: #33405a; }
 .card p { margin: 6px 0 0; }
 .card .badge + .badge { margin-left: 4px; }
-/* Rarity is a left edge, not a background: the text must stay readable at .62 opacity. */
+/* Rarity is a left edge, not a background: the text must stay readable. */
 .card.rarity-uncommon { border-left: 3px solid #4caf7a; }
 .card.rarity-rare { border-left: 3px solid #4a8fe0; }
 .card.rarity-epic { border-left: 3px solid #a46be0; }
@@ -292,3 +305,11 @@ button.danger { background: var(--danger); }
 }
 .field > span:first-child { color: var(--muted); flex: 0 0 96px; }
 .field > span:last-child { flex: 0 0 auto; min-width: 44px; text-align: right; }
+
+/* --- Settings page: section bar and save bar --- */
+.section-bar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 2px; margin: 0 0 6px; padding: 8px 0; background: var(--bg); border-bottom: 1px solid var(--line); }
+.section-bar button { padding: 4px 9px; font-size: 12.5px; }
+.section-bar button:hover { color: var(--text); }
+h3[id^="settings-"] { scroll-margin-top: 92px; }
+.save-bar { position: sticky; bottom: 0; z-index: 2; margin-top: 24px; padding: 12px 0; background: var(--bg); border-top: 1px solid var(--line); }
+.save-bar .unsaved { color: var(--gold); }

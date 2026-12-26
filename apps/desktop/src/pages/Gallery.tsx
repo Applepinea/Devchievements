@@ -103,6 +103,10 @@ export default function Gallery() {
               {!item.unlocked && item.progress ? (
                 <div
                   className="progress"
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={item.progress[1]}
+                  aria-valuenow={Math.min(item.progress[0], item.progress[1])}
                   title={item.progress[0] + " / " + item.progress[1]}
                   aria-label={tf("{current} of {target}", {
                     current: item.progress[0],

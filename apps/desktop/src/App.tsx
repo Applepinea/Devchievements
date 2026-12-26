@@ -3,6 +3,7 @@ import { bootStatus, pageMs, uiLanguage, uiReady, uiTiming } from "./ipc";
 import { setLanguage, t } from "./i18n";
 import Dashboard from "./pages/Dashboard";
 import { uiError } from "./main";
+import ErrorBoundary from "./components/ErrorBoundary";
 
 // Pages are split so opening the dashboard does not pay for parsing the four pages the
 // user is not looking at. Dashboard stays eager: it is the page that opens by default,
@@ -164,6 +165,7 @@ export default function App() {
           <button
             key={p.id}
             className={p.id === current ? "nav active" : "nav"}
+            aria-current={p.id === current ? "page" : undefined}
             onClick={() => setCurrent(p.id)}
           >
             {t(p.label)}
@@ -171,9 +173,11 @@ export default function App() {
         ))}
       </nav>
       <main className="shell">
-        <Suspense fallback={<PageSkeleton />}>
-          <Page />
-        </Suspense>
+        <ErrorBoundary key={current}>
+          <Suspense fallback={<PageSkeleton />}>
+            <Page />
+          </Suspense>
+        </ErrorBoundary>
       </main>
     </div>
   );

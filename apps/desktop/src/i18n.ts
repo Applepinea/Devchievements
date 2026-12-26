@@ -20,6 +20,9 @@ let current: Lang = "en";
 
 /** Simplified Chinese. Keys are the exact English source strings. */
 const ZH: Record<string, string> = {
+  "This page could not be shown": "这个页面无法显示",
+  "Your records are not affected. Try again, or open another page.": "你的记录不受影响。可以重试，或打开其他页面。",
+  "Try again": "重试",
   "About & Diagnostics": "关于与诊断",
   "Achievement unlocked": "成就已解锁",
   "Achievements": "成就",
@@ -156,6 +159,8 @@ const ZH: Record<string, string> = {
   "Samples": "样本数",
   "Save": "保存",
   "Saved.": "已保存。",
+  "Unsaved changes": "有未保存的改动",
+  "Jump to a section": "跳转到分区",
   "Saving...": "保存中…",
   "Scale": "缩放",
   "Scanned {scanned}, imported {ingested}, already known {duplicates}": "扫描 {scanned}，导入 {ingested}，已知 {duplicates}",

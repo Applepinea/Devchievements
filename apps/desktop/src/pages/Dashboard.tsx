@@ -9,6 +9,7 @@ import {
 } from "../ipc";
 import { bytes, channel, dateTime } from "../format";
 import { t, tf } from "../i18n";
+import { rarityName } from "../achievement-text";
 
 export default function Dashboard() {
   const [data, setData] = useState<DashboardView | null>(null);
@@ -68,7 +69,7 @@ export default function Dashboard() {
             <li key={day.localDate} className="row spread">
               <span>{day.localDate}</span>
               <span className="muted">
-                {tf("{n} commits", { n: day.commits })}{day.rank ? " · " + day.rank : ""}
+                {tf("{n} commits", { n: day.commits })}{day.rank ? " · " + rarityName(day.rank) : ""}
               </span>
             </li>
           ))}

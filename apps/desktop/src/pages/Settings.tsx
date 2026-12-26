@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   backupDatabase,
   clearData,
@@ -31,6 +31,30 @@ import {
   type UnlinkedLogin,
 } from "../ipc";
 import { t, tf } from "../i18n";
+
+/**
+ * Edits that were on screen when the user left this page.
+ *
+ * Switching pages unmounts this component, which used to throw unsaved edits away
+ * without a word. Kept for the life of the window only: nothing is written until Save.
+ */
+let unsavedDraft: SettingsView | null = null;
+
+/** Jump targets for the section bar, in page order. Labels are the section headings. */
+const SECTIONS = [
+  { id: "identity", label: "Identity" },
+  { id: "themes", label: "Themes" },
+  { id: "popup", label: "Popup appearance" },
+  { id: "sounds", label: "Sounds" },
+  { id: "assets", label: "Custom assets" },
+  { id: "filters", label: "Event filters" },
+  { id: "privacy", label: "Privacy" },
+  { id: "notifications", label: "Notifications" },
+  { id: "timezone", label: "Timezone" },
+  { id: "ranks", label: "Daily rank thresholds" },
+  { id: "data", label: "Data" },
+  { id: "diagnostics", label: "Diagnostics" },
+] as const;
 
 /** Add an excluded repository id. */
 function AddExclusion({ onAdd }: { onAdd: (id: string) => void }) {
@@ -88,6 +112,16 @@ export default function Settings() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string>("");
   const [saving, setSaving] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
+  // The settings file as last read or written. Comparing against it makes "unsaved" a
+  // fact rather than a flag every control has to remember to set.
+  const [savedJson, setSavedJson] = useState("");
+  const restoredDraft = useRef(unsavedDraft);
+  const dirty = settings !== null && JSON.stringify(settings) !== savedJson;
+  useEffect(() => {
+    // Not before the first load: that would erase the draft it is about to restore.
+    if (settings !== null) unsavedDraft = dirty ? settings : null;
+  }, [dirty, settings]);
   const [confirmClear, setConfirmClear] = useState(false);
   const [backupNotice, setBackupNotice] = useState<string>("");
   const [previewNotice, setPreviewNotice] = useState<string>("");
@@ -132,7 +166,10 @@ export default function Settings() {
       // Applying or resetting a theme writes the popup style through the settings
       // document, so the sliders below have to show the new values.
       try {
-        setSettings(await getSettings());
+        const stored = await getSettings();
+        setSavedJson(JSON.stringify(stored));
+        // Only the popup style moved; other edits still waiting for Save are kept.
+        setSettings((shown) => (shown ? { ...shown, popup: stored.popup } : stored));
       } catch {
         /* the list is already correct; the slider block will catch up on reload */
       }
@@ -271,8 +308,9 @@ export default function Settings() {
     if (!settings) return;
     // Save first: a preview that shows unsaved values would be a lie about what
     // the next notification looks like.
-    await saveSettings(settings);
     try {
+      await saveSettings(settings);
+      setSavedJson(JSON.stringify(settings));
       await showPreview();
       setPreviewNotice(t("Preview opened."));
     } catch (e) {
@@ -310,8 +348,14 @@ export default function Settings() {
 
   const load = useCallback(
     () =>
-      getSettings().then(setSettings, (e: unknown) =>
-        setError(e instanceof Error ? e.message : String(e))),
+      getSettings().then(
+        (stored) => {
+          setSavedJson(JSON.stringify(stored));
+          setSettings(restoredDraft.current ?? stored);
+          restoredDraft.current = null;
+        },
+        (e: unknown) => setError(e instanceof Error ? e.message : String(e)),
+      ),
     [],
   );
 
@@ -328,10 +372,13 @@ export default function Settings() {
     if (!settings) return;
     setSaving(true);
     setNotice("");
+    setSaveFailed(false);
     try {
       await saveSettings(settings);
+      setSavedJson(JSON.stringify(settings));
       setNotice(t("Saved."));
     } catch (e) {
+      setSaveFailed(true);
       setNotice(tf("Could not save: {error}", { error: e instanceof Error ? e.message : String(e) }));
     } finally {
       setSaving(false);
@@ -347,6 +394,17 @@ export default function Settings() {
   return (
     <>
       <h2>{t("Settings")}</h2>
+      <div className="section-bar" role="navigation" aria-label={t("Jump to a section")}>
+        {SECTIONS.map((section) => (
+          <button
+            key={section.id}
+            className="ghost"
+            onClick={() => document.getElementById("settings-" + section.id)?.scrollIntoView()}
+          >
+            {t(section.label)}
+          </button>
+        ))}
+      </div>
       {settings.emails.length === 0 ? (
         <p className="notice">
           {t("No identity yet. Add the email you commit with; until then the companion records nothing rather than guessing which commits are yours.")}
@@ -384,7 +442,7 @@ export default function Settings() {
         {t("Applies immediately: the window reloads. The popup follows the same choice.")}
       </p>
 
-      <h3>{t("Identity")}</h3>
+      <h3 id="settings-identity">{t("Identity")}</h3>
       <p className="muted">
         {t("Commits count only when the author email is one of these. At least one is required before statistics start.")}
       </p>
@@ -485,7 +543,7 @@ export default function Settings() {
         {t("Add mapping")}
       </button>
 
-      <h3>{t("Themes")}</h3>
+      <h3 id="settings-themes">{t("Themes")}</h3>
       <p className="muted">
         {t("A theme is a saved popup appearance. Importing one is validated: a package that contains code or a stylesheet is refused, and ranges are clamped.")}
       </p>
@@ -524,7 +582,7 @@ export default function Settings() {
       </div>
       {themeNotice ? <p className="muted">{themeNotice}</p> : null}
 
-      <h3>{t("Popup appearance")}</h3>
+      <h3 id="settings-popup">{t("Popup appearance")}</h3>
       <p className="muted">
         {t("The notification window. Values outside the allowed range are clamped when saved, so the popup can never be placed off-screen.")}
       </p>
@@ -662,7 +720,7 @@ export default function Settings() {
         <span className="notice">{previewNotice}</span>
       </div>
 
-      <h3>{t("Sounds")}</h3>
+      <h3 id="settings-sounds">{t("Sounds")}</h3>
       <p className="muted">
         {t("Available sounds. Import a WAV to replace one: a file named after a slot (for example commitment) becomes selectable, and an override pointing at it is what actually changes playback.")}
       </p>
@@ -684,7 +742,7 @@ export default function Settings() {
       </div>
       <p className="notice" data-testid="sound-preview-notice">{soundPreviewNotice}</p>
 
-      <h3>{t("Custom assets")}</h3>
+      <h3 id="settings-assets">{t("Custom assets")}</h3>
       <p className="muted">
         {t("Images and sounds you import. Each file is checked against its actual bytes before it is stored: a renamed document is refused, and an SVG that could run code is rejected rather than sanitised.")}
       </p>
@@ -710,7 +768,7 @@ export default function Settings() {
         </ul>
       )}
 
-      <h3>{t("Event filters")}</h3>
+      <h3 id="settings-filters">{t("Event filters")}</h3>
       <p className="muted">
         {t("These affect your dashboard and ordinary statistics only. Built-in achievements keep counting everything: excluding a repository here never takes an achievement away.")}
       </p>
@@ -765,7 +823,7 @@ export default function Settings() {
         }}
       />
 
-      <h3>{t("Privacy")}</h3>
+      <h3 id="settings-privacy">{t("Privacy")}</h3>
       <label className="row">
         <input
           type="checkbox"
@@ -780,7 +838,7 @@ export default function Settings() {
         {t("Privacy mode hides context. It does not encrypt anything and does not detect screen sharing.")}
       </p>
 
-      <h3>{t("Notifications")}</h3>
+      <h3 id="settings-notifications">{t("Notifications")}</h3>
       <label className="row">
         <input
           type="checkbox"
@@ -852,7 +910,7 @@ export default function Settings() {
         {t(", which signing out and back in follows; uninstalling removes the same entry, so nothing is left behind. Combined with start hidden this is the usual companion setup: running from login, silent until it has something to say.")}
       </p>
 
-      <h3>{t("Timezone")}</h3>
+      <h3 id="settings-timezone">{t("Timezone")}</h3>
       <input
         value={settings.timezone ?? ""}
         placeholder={settings.effectiveTimezone}
@@ -879,7 +937,7 @@ export default function Settings() {
         {t("With 04:00, a commit at 02:30 counts for the day before: late nights stay on the day you were working. Applies to new commits; earlier ones keep the day they were recorded with.")}
       </p>
 
-      <h3>{t("Daily rank thresholds")}</h3>
+      <h3 id="settings-ranks">{t("Daily rank thresholds")}</h3>
       <label className="row">
         <input
           type="checkbox"
@@ -956,7 +1014,7 @@ export default function Settings() {
         {t("Commits recorded while the app was closed arrive late. Fresh ones are celebrated, older ones are summarised once, and anything older still only updates the numbers. The summary never plays a sound.")}
       </p>
 
-      <h3>{t("Data")}</h3>
+      <h3 id="settings-data">{t("Data")}</h3>
       <p className="muted">
         {tf("Database: {size} KB", { size: (settings.databaseBytes / 1024).toFixed(1) })}
       </p>
@@ -966,7 +1024,7 @@ export default function Settings() {
         <button onClick={() => void onBackup()}>{t("Back up now")}</button>
       </div>
 
-      <h3>{t("Diagnostics")}</h3>
+      <h3 id="settings-diagnostics">{t("Diagnostics")}</h3>
       <p className="muted">
         {t("Writes a JSON report next to the database: counters, outbox health, capabilities and settings. Attach it to a bug report. The redacted form replaces repository names with stable aliases and masks the data path.")}
       </p>
@@ -1041,11 +1099,13 @@ export default function Settings() {
         {t("Deleting removes the database and the spool. Settings and backups stay.")}
       </p>
 
-      <div className="row">
+      <div className="row save-bar" role="status">
         <button onClick={() => void save()} disabled={saving}>
           {saving ? t("Saving...") : t("Save")}
         </button>
-        <span className="notice">{notice}</span>
+        {saveFailed ? <span className="error">{notice}</span> : null}
+        {dirty ? <span className="unsaved">{t("Unsaved changes")}</span> : null}
+        {!dirty && !saveFailed ? <span className="muted">{notice}</span> : null}
       </div>
     </>
   );

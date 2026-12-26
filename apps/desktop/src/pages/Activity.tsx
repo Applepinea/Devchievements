@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { getActivity, type ActivityDay } from "../ipc";
-import { t, tf } from "../i18n";
+import { t } from "../i18n";
+import { rarityName } from "../achievement-text";
 
 export default function Activity() {
   const [days, setDays] = useState<ActivityDay[] | null>(null);
@@ -36,7 +37,7 @@ export default function Activity() {
                 />
               </span>
               <span className="muted mono">
-                {day.commits}{day.rank ? " · " + day.rank : ""}
+                {day.commits}{day.rank ? " · " + rarityName(day.rank) : ""}
               </span>
             </li>
           ))}
