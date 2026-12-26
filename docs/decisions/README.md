@@ -40,6 +40,7 @@
 | [0025](0025-extension-outbox-and-summary.md) | 扩展侧 Outbox 与只读摘要（ADR-0018 范围内补完 Phase 3a） | `Accepted` |
 | [0026](0026-user-rule-scope-and-repetition.md) | 自定义成就的统计范围、稀有度、隐藏、可重复与专属资源 | `Accepted` |
 | [0027](0027-time-zone-day-boundary-and-preferences.md) | 时区默认值、日界线、每日等级阈值与新鲜度分档成为用户设置 | `Accepted` |
+| 0028 | 应用内更新的更新源（仅手动检查） | 见 STATUS |
 | 0006 | 数据模型与投影设计 | 目标 Phase 1 |
 
 | 0008 | Outbox 与通知所有权状态机 | 目标 Phase 1 |
