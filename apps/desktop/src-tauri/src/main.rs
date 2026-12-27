@@ -255,6 +255,9 @@ pub(crate) static UI_READY: AtomicBool = AtomicBool::new(false);
 /// Set when the user asks for an immediate drain from the tray.
 static DRAIN_NOW: AtomicBool = AtomicBool::new(false);
 
+/// How often processed spool files are cleaned up while the app runs.
+const SPOOL_CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// Ask the drain loop to run now instead of waiting out its 50 ms poll.
 ///
 /// Used after work that produced new Spool records (replaying parked reports), so a
@@ -771,17 +774,14 @@ fn spawn_drain_loop(app: tauri::AppHandle) {
                 }
             };
 
-            // Checked once, so a machine with no identity says so before the loop.
-            let (mut identity, source) = load_identity(&data_dir);
-            match source {
+            // Spec 7: no confirmed email means statistics MUST NOT start. Said once, so
+            // the log explains why nothing is counted. The loop below runs either way: it
+            // used to end here, and the email saved in the first-run wizard then had no
+            // effect until the app was restarted.
+            match identity_source(&data_dir) {
                 IdentitySource::Settings => println!("IDENTITY from settings.json"),
                 IdentitySource::GitConfig => println!("IDENTITY from git config (unconfirmed)"),
-                IdentitySource::None => {
-                    // Spec 7: no email means statistics MUST NOT start. Say so loudly
-                    // instead of silently counting nothing.
-                    println!("IDENTITY MISSING: refusing to count (spec 7)");
-                    return;
-                }
+                IdentitySource::None => println!("IDENTITY MISSING: refusing to count (spec 7)"),
             }
 
             // Spec 12: the user's zone, or the system's -- never a constant. It is
@@ -814,9 +814,17 @@ fn spawn_drain_loop(app: tauri::AppHandle) {
             // It is rewritten when something it reports could have changed: after an
             // ingest, and when the user's own rules change.
             let mut snapshot_rules: Option<String> = None;
+            let mut last_cleanup: Option<std::time::Instant> = None;
             loop {
+                if last_cleanup.is_none_or(|at| at.elapsed() >= SPOOL_CLEANUP_INTERVAL) {
+                    last_cleanup = Some(std::time::Instant::now());
+                    if let Err(e) = companion.prune_spool() {
+                        println!("SPOOL cleanup failed: {e}");
+                    }
+                }
+
                 let stored = settings::Settings::load(&settings_path());
-                identity = stored.to_identity();
+                let identity = stored.to_identity();
                 let rules_now =
                     serde_json::to_string(&stored.user_achievements).unwrap_or_default();
                 let mut refresh_snapshot = snapshot_rules.as_deref() != Some(rules_now.as_str());
@@ -834,19 +842,28 @@ fn spawn_drain_loop(app: tauri::AppHandle) {
                     stored.digest.digest_hours,
                 ));
                 companion.replace_user_rules(stored.user_achievements);
-                match companion.drain_once(&identity).await {
-                    Ok(report) if report.refused > 0 => {
-                        // Visibility matters: a silent refusal looks like a broken app.
-                        println!(
-                            "REFUSED {} record(s): author is not a configured email",
-                            report.refused
-                        );
+                // Without an email the records stay queued, and reading the queue twenty
+                // times a second to refuse them again would only fill the log.
+                if identity.is_configured() {
+                    if let Ok(report) = companion.drain_once(&identity).await {
+                        if report.refused > 0 {
+                            // Visibility matters: a silent refusal looks like a broken app.
+                            println!(
+                                "REFUSED {} record(s): author is not a configured email",
+                                report.refused
+                            );
+                        }
+                        if report.files_set_aside > 0 {
+                            println!(
+                                "DAMAGED {} spool file(s) could not be used; kept in spool/damaged",
+                                report.files_set_aside
+                            );
+                        }
+                        if report.ingested > 0 {
+                            println!("INGESTED {}", report.ingested);
+                            refresh_snapshot = true;
+                        }
                     }
-                    Ok(report) if report.ingested > 0 => {
-                        println!("INGESTED {}", report.ingested);
-                        refresh_snapshot = true;
-                    }
-                    _ => {}
                 }
                 let _ = processor.deliver_pending(&mut sink, 3).await;
                 if refresh_snapshot {
@@ -879,7 +896,7 @@ fn spawn_drain_loop(app: tauri::AppHandle) {
     });
 }
 
-/// Where the identity came from, so the log can say how much to trust it.
+/// Where an identity is available, so the log can say why commits do or do not count.
 enum IdentitySource {
     /// Confirmed by the user in settings.
     Settings,
@@ -889,44 +906,24 @@ enum IdentitySource {
     None,
 }
 
-/// Load the identity.
+/// Find out where an identity is available (spec 7).
 ///
-/// Resolution order follows spec 7: an explicit setting outranks a suggestion read
-/// from Git. The Git value is labelled as unconfirmed because the user never agreed
-/// to it, and it may be someone else's on a shared machine.
-fn load_identity(data_dir: &std::path::Path) -> (Identity, IdentitySource) {
-    if let Some(identity) = identity_from_settings(data_dir) {
-        if identity.is_configured() {
-            return (identity, IdentitySource::Settings);
-        }
-    }
-
-    let suggested = devchievements_git_hooks::gitread::config_read::suggest_identity(data_dir);
-    if suggested.is_configured() {
-        return (suggested, IdentitySource::GitConfig);
-    }
-
-    (Identity::default(), IdentitySource::None)
-}
-
-/// Read `settings.json` next to the database.
+/// Only the one in settings is ever counted with. The Git value is reported because it
+/// means one click in the wizard is missing, but the user never agreed to it, and it may
+/// be someone else's on a shared machine.
 ///
-/// Deliberately tiny for Phase 2a: the settings UI does not exist yet, but the file
-/// format does, so the identity path is real rather than hardcoded. Spec 26.4 requires
-/// configuration to be versioned; unknown fields are ignored rather than rejected so a
-/// newer build's file still loads.
-fn identity_from_settings(data_dir: &std::path::Path) -> Option<Identity> {
-    let path = data_dir.join("settings.json");
-    // Parsed through the typed settings model rather than by hand: a hand-rolled
-    // reader silently ignored the GitHub login mappings, so every browser report was
-    // refused while the file looked perfectly correct.
-    let stored = settings::Settings::load(&path);
-    let identity = stored.to_identity();
-    if identity.is_configured() {
-        Some(identity)
-    } else {
-        None
+/// Settings are parsed through the typed model rather than by hand: a hand-rolled reader
+/// silently ignored the GitHub login mappings, so every browser report was refused while
+/// the file looked perfectly correct.
+fn identity_source(data_dir: &std::path::Path) -> IdentitySource {
+    let stored = settings::Settings::load(&data_dir.join("settings.json"));
+    if stored.to_identity().is_configured() {
+        return IdentitySource::Settings;
     }
+    if devchievements_git_hooks::gitread::config_read::suggest_identity(data_dir).is_configured() {
+        return IdentitySource::GitConfig;
+    }
+    IdentitySource::None
 }
 
 // ---------------------------------------------------------------- UI commands

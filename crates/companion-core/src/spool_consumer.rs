@@ -2,14 +2,17 @@
 //!
 //! # The ordering that makes this safe
 //!
-//! 1. Read every pending record.
-//! 2. Ingest each one **idempotently** (the event id is the primary key).
-//! 3. Only after all of them are durable, move the Spool files to `consumed/`.
+//! 1. Read the pending files.
+//! 2. Ingest each record **idempotently** (the event id is the primary key).
+//! 3. Only after all records of a file are durable, move that file to `consumed/`.
 //!
 //! Step 3 must come last. If the process dies between 2 and 3, the same records are
 //! re-read on the next start and rejected as duplicates; nothing is lost and nothing
 //! is double-counted. Doing it the other way round would lose events on a crash,
 //! which spec 10.5 forbids outright.
+//!
+//! It must also move what step 1 read and nothing else: commits keep arriving while
+//! step 2 runs, and moving "whatever is pending now" throws those away unread.
 //!
 //! # Freshness
 //!
@@ -30,7 +33,7 @@ use devchievements_events::{
     CanonicalRepositoryId, Event, EventId, EventSource, EventType, Identity, LocalDate,
     SchemaVersion, SourceConfidence,
 };
-use devchievements_git_hooks::spool::{Record, Spool, SpoolError};
+use devchievements_git_hooks::spool::{Record, Spool, SpoolError, CONSUMED_RETENTION};
 use devchievements_notifications::{freshness_action_with, FreshnessBands};
 use devchievements_storage::ingest::{self, IngestOutcome};
 use devchievements_storage::projections;
@@ -144,6 +147,8 @@ pub struct DrainReport {
     /// Records refused by the identity gate.
     pub refused: usize,
     /// Records that failed validation or storage.
+    ///
+    /// Only a storage failure is worth another attempt; see [`Self::retry_needed`].
     pub failed: usize,
     /// Records skipped as damaged before ingestion.
     pub damaged: usize,
@@ -151,6 +156,8 @@ pub struct DrainReport {
     pub queued_notifications: usize,
     /// Spool files moved to consumed.
     pub files_consumed: usize,
+    /// Spool files kept apart because some of their records can never be used.
+    pub files_set_aside: usize,
     /// Whether a drain should be retried soon (a record failed for a non-fatal reason).
     pub retry_needed: bool,
 }
@@ -236,63 +243,88 @@ impl Companion {
     /// two calls.
     pub async fn drain_once(&self, identity: &Identity) -> Result<DrainReport, SpoolError> {
         let spool = Spool::open(&self.config.spool_dir)?;
-        let outcome = spool.read_all()?;
+        let files = spool.read_pending()?;
 
         let mut report = DrainReport {
-            read: outcome.records.len(),
-            damaged: outcome.damaged.len(),
+            read: files.iter().map(|f| f.records.len()).sum(),
+            damaged: files.iter().map(|f| f.damaged.len()).sum(),
             ..Default::default()
         };
 
-        if outcome.records.is_empty() {
+        // Spec 7: nothing may be counted before the user has said who they are. The
+        // records stay queued, because the same commits do count once that is done.
+        if !identity.is_configured() {
+            report.refused = report.read;
             return Ok(report);
         }
 
-        for record in &outcome.records {
-            match self.ingest_record(record, identity).await {
-                Ok(IngestResult::Ingested { notifications }) => {
-                    report.ingested += 1;
-                    report.queued_notifications += notifications;
-                }
-                Ok(IngestResult::Duplicate) => report.duplicates += 1,
-                Ok(IngestResult::Refused) => report.refused += 1,
-                Err(reason) => {
-                    // A storage failure is not the record's fault; leave the Spool
-                    // file in place so nothing is lost and retry later.
-                    // A discarded reason makes a failed record indistinguishable from
-                    // a missing one. Keep the diagnostic available on demand.
-                    if std::env::var_os("DEVCH_DRAIN_DEBUG").is_some() {
-                        eprintln!("DRAIN RECORD FAILED: {reason}");
+        for file in &files {
+            let mut retry = false;
+            let mut unusable = !file.damaged.is_empty();
+            for record in &file.records {
+                match self.ingest_record(record, identity).await {
+                    Ok(IngestResult::Ingested { notifications }) => {
+                        report.ingested += 1;
+                        report.queued_notifications += notifications;
                     }
-                    let _ = reason;
-                    report.failed += 1;
-                    report.retry_needed = true;
+                    Ok(IngestResult::Duplicate) => report.duplicates += 1,
+                    Ok(IngestResult::Refused) => report.refused += 1,
+                    Err(error) => {
+                        report.failed += 1;
+                        let reason = match error {
+                            RecordError::Unusable(reason) => {
+                                unusable = true;
+                                reason
+                            }
+                            RecordError::Storage(reason) => {
+                                retry = true;
+                                reason
+                            }
+                        };
+                        // A discarded reason makes a failed record indistinguishable
+                        // from a missing one. Keep the diagnostic available on demand.
+                        if std::env::var_os("DEVCH_DRAIN_DEBUG").is_some() {
+                            eprintln!("DRAIN RECORD FAILED: {reason}");
+                        }
+                    }
                 }
+            }
+
+            if retry {
+                // Not the record's fault: leave the file queued for the next drain.
+                report.retry_needed = true;
+            } else if unusable {
+                // The rest of the file is in the database. Reading it again would not
+                // change the outcome, and a queue that never empties ends up full.
+                report.files_set_aside += usize::from(spool.set_aside(file)?);
+            } else {
+                report.files_consumed += usize::from(spool.consume(file)?);
             }
         }
 
-        // Only consume the files when nothing failed. A partial failure means we want
-        // the same records again on the next drain.
-        if !report.retry_needed {
-            report.files_consumed = spool.mark_consumed()?;
-        }
-
         Ok(report)
+    }
+
+    /// Delete processed spool files that have been kept long enough (ADR-0007).
+    pub fn prune_spool(&self) -> Result<usize, SpoolError> {
+        Spool::open(&self.config.spool_dir)?.prune_consumed(CONSUMED_RETENTION)
     }
 
     async fn ingest_record(
         &self,
         record: &Record,
         identity: &Identity,
-    ) -> Result<IngestResult, String> {
-        let payload: serde_json::Value =
-            serde_json::from_str(&record.payload).map_err(|e| format!("bad payload: {e}"))?;
+    ) -> Result<IngestResult, RecordError> {
+        let payload: serde_json::Value = serde_json::from_str(&record.payload)
+            .map_err(|e| RecordError::Unusable(format!("bad payload: {e}")))?;
 
         // Two record kinds arrive here: hook captures (the original path) and reports
         // forwarded by the browser extension through the Native Messaging host.
         // Both become events; neither is trusted beyond what its rule set accepts.
         let Some(event) = self.event_from_record_payload(&payload) else {
-            return Err("payload did not describe a supported event".to_string());
+            return Err(RecordError::Unusable(
+                "payload did not describe a supported event".to_string(),
+            ));
         };
 
         let occurred = event.occurred_at;
@@ -380,7 +412,7 @@ impl Companion {
             }),
             Ok(IngestOutcome::IngestedSilently) => Ok(IngestResult::Ingested { notifications: 0 }),
             Ok(IngestOutcome::Duplicate) => Ok(IngestResult::Duplicate),
-            Ok(IngestOutcome::Rejected(reason)) => Err(reason),
+            Ok(IngestOutcome::Rejected(reason)) => Err(RecordError::Unusable(reason)),
             Ok(IngestOutcome::Refused(_refusal)) => {
                 // Spec 7 says refuse; it does not say "and forget it". A browser
                 // report refused because the account is not linked is a setup step
@@ -388,7 +420,7 @@ impl Companion {
                 self.park_refused(&event, &payload, &record.payload).await;
                 Ok(IngestResult::Refused)
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(RecordError::Storage(e.to_string())),
         }
     }
 
@@ -553,6 +585,14 @@ enum IngestResult {
     Ingested { notifications: usize },
     Duplicate,
     Refused,
+}
+
+/// Why a record was not ingested, split by what to do about it.
+enum RecordError {
+    /// The record itself is the problem, so every further attempt ends the same way.
+    Unusable(String),
+    /// The database could not take it now. The record is fine.
+    Storage(String),
 }
 
 fn now_millis() -> i64 {

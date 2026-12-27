@@ -37,7 +37,7 @@ Everything is stored in a single folder on your computer:
 %LOCALAPPDATA%\devchievements\
   companion.db      commit counts, achievements, notification history
   settings.json     your identity email, language, sound and popup settings
-  spool\            records written by the Git hook before they are read
+  spool\            records written by the Git hook; kept up to 7 days after they are read
   assets\           images and sounds you imported yourself
   companion.log     a short log of what the application printed at start-up
 ```

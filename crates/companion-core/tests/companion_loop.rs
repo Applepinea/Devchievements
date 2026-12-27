@@ -174,6 +174,126 @@ async fn a_record_replayed_before_consumption_is_a_duplicate() {
     fx.cleanup();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn commits_arriving_during_a_drain_are_not_lost() {
+    // A drain spends milliseconds per record in SQLite, and a rebase or a script commits
+    // faster than that, so records keep landing while one is running. Every one of them
+    // must still be there for the next pass.
+    const COMMITS: usize = 300;
+    let fx = Fixture::new("during-drain").await;
+    let spool_dir = fx.spool.clone();
+    let writer = std::thread::spawn(move || {
+        for i in 0..COMMITS {
+            push_record(
+                &spool_dir,
+                &format!("evt-{i}"),
+                &format!("{i:040x}"),
+                now_ms(),
+                1,
+            );
+        }
+    });
+
+    let companion = fx.companion();
+    let mut ingested = 0;
+    while !writer.is_finished() {
+        let report = companion.drain_once(&identity()).await.expect("drain");
+        assert_eq!(report.failed, 0, "{report:?}");
+        ingested += report.ingested;
+    }
+    writer.join().expect("writer");
+    ingested += companion
+        .drain_once(&identity())
+        .await
+        .expect("last drain")
+        .ingested;
+
+    assert_eq!(ingested, COMMITS, "every commit must be counted");
+    let (commits, _) = companion
+        .statistics("local:C:/repos/demo/.git")
+        .await
+        .expect("stats");
+    assert_eq!(commits as usize, COMMITS);
+
+    fx.cleanup();
+}
+
+#[tokio::test]
+async fn a_record_that_can_never_be_an_event_does_not_hold_up_the_others() {
+    // It used to keep every spool file in place: the same records were read again on
+    // each pass until the spool was full and new commits were refused.
+    let fx = Fixture::new("poison").await;
+    push_record(&fx.spool, "evt-1", &"a".repeat(40), now_ms(), 1);
+    Spool::open(&fx.spool)
+        .expect("spool")
+        .append("evt-nonsense", r#"{"event_id":"evt-nonsense"}"#)
+        .expect("append");
+
+    let first = fx.companion().drain_once(&identity()).await.expect("drain");
+    assert_eq!(first.ingested, 1);
+    assert_eq!(first.failed, 1);
+    assert!(!first.retry_needed, "trying again would not help");
+    assert_eq!((first.files_consumed, first.files_set_aside), (1, 1));
+
+    let second = fx.companion().drain_once(&identity()).await.expect("again");
+    assert_eq!(
+        second.read, 0,
+        "neither record may be read again: {second:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(fx.spool.join("damaged"))
+            .expect("damaged")
+            .count(),
+        1,
+        "the unusable record is kept, not deleted (spec 10.4)"
+    );
+
+    fx.cleanup();
+}
+
+#[tokio::test]
+async fn a_database_failure_leaves_the_commits_queued() {
+    let fx = Fixture::new("db-failure").await;
+    push_record(&fx.spool, "evt-1", &"b".repeat(40), now_ms(), 1);
+    sqlx::query("ALTER TABLE events RENAME TO events_away")
+        .execute(&fx.pool)
+        .await
+        .expect("break the database");
+
+    let broken = fx.companion().drain_once(&identity()).await.expect("drain");
+    assert!(broken.retry_needed, "{broken:?}");
+    assert_eq!((broken.files_consumed, broken.files_set_aside), (0, 0));
+
+    sqlx::query("ALTER TABLE events_away RENAME TO events")
+        .execute(&fx.pool)
+        .await
+        .expect("repair the database");
+    let repaired = fx.companion().drain_once(&identity()).await.expect("drain");
+    assert_eq!(repaired.ingested, 1, "{repaired:?}");
+
+    fx.cleanup();
+}
+
+#[tokio::test]
+async fn commits_made_before_an_email_is_set_wait_instead_of_being_dropped() {
+    // Spec 7 forbids counting without an identity. It does not ask for the commits to
+    // be thrown away, and the user may be one click from finishing the wizard.
+    let fx = Fixture::new("noid-wait").await;
+    push_record(&fx.spool, "evt-1", &"d".repeat(40), now_ms(), 1);
+
+    let before = fx
+        .companion()
+        .drain_once(&Identity::default())
+        .await
+        .expect("drain without an identity");
+    assert_eq!(before.ingested, 0);
+
+    let after = fx.companion().drain_once(&identity()).await.expect("drain");
+    assert_eq!(after.ingested, 1, "{after:?}");
+
+    fx.cleanup();
+}
+
 #[tokio::test]
 async fn an_unconfigured_identity_is_refused() {
     let fx = Fixture::new("noid").await;
