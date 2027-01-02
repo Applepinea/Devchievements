@@ -1,6 +1,6 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { invoke } from "../ipc";
-import { t, tf } from "../i18n";
+import { setLanguage, t, tf } from "../i18n";
 import { achievementName, rarityUnlockedLine } from "../achievement-text";
 
 interface Payload {
@@ -42,8 +42,8 @@ function wording(payload: Payload): { label: string; title: string; body: string
         n === 0
           ? payload.title
           : n === 1
-            ? t("1 achievement unlocked while you were away")
-            : tf("{n} achievements unlocked while you were away", { n }),
+            ? t("1 achievement unlocked")
+            : tf("{n} achievements unlocked", { n }),
       body: payload.body,
     };
   }
@@ -75,6 +75,10 @@ interface PopupRender {
   opacity: number;
   animationMs: number;
   blur: number;
+  /** How long the window stays, so the fade-out ends with it. */
+  displayMs: number;
+  /** The language setting: a popup is a window of its own and starts in English. */
+  language: string;
 }
 
 // The payload travels in the URL fragment so the popup can draw on its first frame.
@@ -86,7 +90,9 @@ function readPayload(): Payload | null {
   const raw = params.get("data");
   if (!raw) return null;
   try {
-    return JSON.parse(decodeURIComponent(raw)) as Payload;
+    const payload = JSON.parse(raw) as Payload;
+    if (payload.style) setLanguage(payload.style.language);
+    return payload;
   } catch {
     return null;
   }
@@ -98,6 +104,9 @@ function monogram(title: string): string {
   const first = title.trim().charAt(0);
   return first ? first.toUpperCase() : "?";
 }
+
+/** Must match `popup-out` in styles.css. */
+const FADE_OUT_MS = 420;
 
 export default function Popup() {
   const [payload] = useState<Payload | null>(readPayload);
@@ -133,6 +142,7 @@ export default function Popup() {
         "--popup-opacity": String(style.opacity / 100),
         "--popup-anim": style.animationMs + "ms",
         "--popup-blur": style.blur + "px",
+        "--popup-leave": Math.max(0, style.displayMs - FADE_OUT_MS) + "ms",
       } as CSSProperties)
     : undefined;
 
@@ -151,7 +161,7 @@ export default function Popup() {
             }}
           />
         ) : (
-          <span className="popup-monogram">{monogram(words.title)}</span>
+          <span className="popup-monogram">{payload.kind === "digest" && payload.count ? payload.count : monogram(words.title)}</span>
         )}
       </div>
       <div className="popup-text">

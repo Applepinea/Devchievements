@@ -14,7 +14,7 @@
 #   signatures are a different thing and ARE produced here: they prove an
 #   artifact came from us, not that Windows trusts the publisher name.
 #
-# Required repository secrets:
+# Optional repository secrets (without them there are no update signatures):
 #   TAURI_SIGNING_PRIVATE_KEY           private key from `tauri signer generate`
 #   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  its password
 # The matching public key is the `plugins.updater.pubkey` in tauri.conf.json;
@@ -45,6 +45,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.version.outputs.tag }}
+      signing: ${{ steps.signing.outputs.enabled }}
     steps:
       - uses: actions/checkout@v4
 
@@ -58,6 +59,20 @@ jobs:
             node scripts/check-version.mjs "$GITHUB_REF_NAME"
           else
             node scripts/check-version.mjs
+          fi
+
+      # Update signatures matter once the app has an update source. Without the key the
+      # release is still complete; it just carries no .sig and no latest.json.
+      - name: See whether the update signing key is configured
+        id: signing
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -n "$KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::TAURI_SIGNING_PRIVATE_KEY is not set: building without update signatures"
           fi
 
   verify:
@@ -112,14 +127,14 @@ jobs:
       - name: Build extension
         run: pnpm --filter @devchievements/extension build
 
-      # Tauri reads both of these while compiling, for tests too: the UI from
-      # frontendDist and the helper from bundle.resources. Without them the test step
+      # Tauri reads these while compiling, for tests too: the UI from frontendDist, the
+      # programs and the extension from bundle.resources. Without them the test step
       # below fails before a single test runs.
       - name: Build desktop UI
         run: pnpm --filter @devchievements/desktop build
 
-      - name: Build the git helper
-        run: cargo build --release -p devchievements-helper
+      - name: Build the bundled programs
+        run: cargo build --release --locked -p devchievements-helper -p devchievements-native-host
 
       # The desktop app is a separate cargo project (it needs MSVC, the workspace
       # builds with GNU locally), so its tests are its own step. This is where the
@@ -156,10 +171,23 @@ jobs:
       - name: Build desktop UI
         run: pnpm --filter @devchievements/desktop build
 
-      # The helper is a bundle resource (tauri.conf.json bundle.resources), so it
-      # must be at target/release/devch-helper.exe before the bundle step looks.
-      - name: Build the git helper
-        run: cargo build --release -p devchievements-helper
+      # Bundle resources (tauri.conf.json bundle.resources): the extension, and both
+      # programs under target/release, before the bundle step looks.
+      - name: Build extension
+        run: |
+          pnpm --filter @devchievements/extension exec wxt prepare
+          pnpm --filter @devchievements/extension build
+
+      - name: Build the bundled programs
+        run: cargo build --release --locked -p devchievements-helper -p devchievements-native-host
+
+      # The bundler refuses to make update artifacts without a key.
+      - name: Turn off update artifacts
+        if: needs.version.outputs.signing != 'true'
+        shell: bash
+        run: |
+          sed -i 's/"createUpdaterArtifacts": true/"createUpdaterArtifacts": false/' apps/desktop/src-tauri/tauri.conf.json
+          grep -q '"createUpdaterArtifacts": false' apps/desktop/src-tauri/tauri.conf.json
 
       # tauri-action runs `tauri build`, signs the NSIS installer with
       # TAURI_SIGNING_PRIVATE_KEY, and (includeUpdaterJson) writes and uploads
@@ -176,18 +204,31 @@ jobs:
           releaseName: "Devchievements ${{ needs.version.outputs.tag }}"
           releaseBody: |
             Not Authenticode-signed: Windows SmartScreen will warn until a code signing
-            certificate is configured (spec 40.4). Update artifacts are signed
-            with the updater key, which is a different signature.
+            certificate is configured. The checksums are in SHA256SUMS.txt.
           releaseDraft: true
           prerelease: false
-          includeUpdaterJson: true
+          includeUpdaterJson: ${{ needs.version.outputs.signing == 'true' }}
 
       # The .sig files are what an update feed serves next to each installer, so
       # a release without them cannot be updated from. Fail loudly instead.
       - name: Check that update signatures exist
+        if: needs.version.outputs.signing == 'true'
         shell: pwsh
         run: |
           $sigs = Get-ChildItem -Path apps/desktop/src-tauri/target/release/bundle -Recurse -Filter *.sig
           if (-not $sigs) { throw "no .sig artifacts: the installer was not signed for updates" }
           $sigs | ForEach-Object { Write-Output $_.FullName }
 
+      # The Store build cannot carry the extension, so it is also a download of its own.
+      - name: Add the extension and the checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          pnpm --filter @devchievements/extension zip
+          mkdir out
+          cp apps/extension/.output/*-chrome.zip "out/devchievements-extension-$TAG.zip"
+          cp apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe out/
+          (cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          gh release upload "$TAG" out/devchievements-extension-*.zip out/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY"

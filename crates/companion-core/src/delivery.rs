@@ -215,14 +215,14 @@ impl OutboxProcessor {
         Ok(res.rows_affected() as usize)
     }
 
+    /// Everything at once: a limit would split the digest, and the rows of one event.
     async fn take_ready(&self) -> Result<Vec<PendingNotification>, OutboxError> {
         let rows = sqlx::query(
             "SELECT notification_id, event_id, kind, payload, attempts
              FROM outbox
              WHERE status IN ('created','desktop_pending')
                AND display_attempted_at IS NULL
-             ORDER BY created_at ASC, notification_id ASC
-             LIMIT 100",
+             ORDER BY created_at ASC, notification_id ASC",
         )
         .fetch_all(&self.pool)
         .await?;

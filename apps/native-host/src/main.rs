@@ -48,9 +48,14 @@ fn main() -> io::Result<()> {
         }
         let len = u32::from_ne_bytes(len_buf) as usize;
         // The browser caps messages at 1 MiB in and 4 KiB out; anything larger is a
-        // protocol violation rather than something to buffer.
+        // protocol violation rather than something to buffer. What follows cannot be
+        // split into messages any more, so the conversation ends; the browser reports
+        // that to the extension, which keeps its copy.
         if len == 0 || len > 1024 * 1024 {
-            continue;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "message length out of range",
+            ));
         }
         let mut buf = vec![0u8; len];
         reader.read_exact(&mut buf)?;
@@ -70,9 +75,9 @@ fn main() -> io::Result<()> {
 /// The browser passes the caller's origin as the first argument, and that is the one
 /// field a page cannot forge -- unlike anything inside the message body, which is just
 /// JSON we were handed. The ID is fixed by the extension's public key
-/// (`apps/extension/extension-key.pub`), so it survives rebuilds and matches what
-/// `scripts/dev/register-native-host.mjs` writes into the manifest.
-const EXPECTED_ORIGIN: &str = "chrome-extension://gfgbmedanlpminnlbbdefojbgphoekbj/";
+/// (`apps/extension/extension-key.pub`), so it survives rebuilds and matches the
+/// manifest the app registers.
+const EXPECTED_ORIGIN: &str = browser_event::EXTENSION_ORIGIN;
 
 /// Check the origin the browser passed as `argv[1]`.
 ///

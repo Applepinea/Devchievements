@@ -155,3 +155,12 @@ FunctionEnd
     DetailPrint "Git for Windows not available; the app will run without commit capture."
   ${EndIf}
 !macroend
+
+; What the app registered for the browser (browser_link.rs). An update runs the
+; uninstaller too, and then the browser has to keep finding the host.
+!macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $UpdateMode <> 1
+    DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\com.devchievements.host"
+    DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.devchievements.host"
+  ${EndIf}
+!macroend

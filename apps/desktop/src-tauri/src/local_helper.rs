@@ -24,8 +24,12 @@ pub(crate) const HELPER_NAME: &str = "devch-helper.exe";
 
 /// Where the helper shipped with the app lives.
 pub(crate) fn packaged_helper() -> Option<PathBuf> {
+    packaged(HELPER_NAME)
+}
+
+fn packaged(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let candidate = exe.parent()?.join(HELPER_NAME);
+    let candidate = exe.parent()?.join(name);
     candidate.is_file().then_some(candidate)
 }
 
@@ -64,7 +68,7 @@ fn refresh(source: &Path, target: &Path) -> Result<(), String> {
     // happens to run is worse than no helper at all.
     let staging = target.with_extension("exe.tmp");
     std::fs::copy(source, &staging)
-        .map_err(|e| format!("cannot copy the helper from {}: {e}", source.display()))?;
+        .map_err(|e| format!("cannot copy {}: {e}", source.display()))?;
     std::fs::rename(&staging, target)
         .map_err(|e| format!("cannot replace {}: {e}", target.display()))?;
     println!("HELPER synced from package to {}", target.display());
@@ -76,8 +80,13 @@ fn refresh(source: &Path, target: &Path) -> Result<(), String> {
 /// Returns `Err` with a sentence a user could act on: the packaged file is missing,
 /// or the copy failed. A hook that points at nothing would break every commit.
 pub(crate) fn ensure(data_dir: &Path) -> Result<PathBuf, String> {
-    let target = managed_helper(data_dir);
-    let source = packaged_helper();
+    ensure_program(data_dir, HELPER_NAME)
+}
+
+/// [`ensure`] for any program that something other than the app starts.
+pub(crate) fn ensure_program(data_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let target = data_dir.join(BIN_DIR).join(name);
+    let source = packaged(name);
 
     if let Some(source) = &source {
         if is_current(source, &target) {
@@ -86,8 +95,8 @@ pub(crate) fn ensure(data_dir: &Path) -> Result<PathBuf, String> {
         let refreshed = refresh(source, &target);
         return match refreshed {
             Ok(()) => Ok(target),
-            // Windows does not replace a program while a commit is running it. The
-            // copy from before the update still records; the next launch tries again.
+            // Windows does not replace a program while a commit or a browser is
+            // running it. The copy from before the update still works; the next launch tries again.
             Err(e) if target.is_file() => {
                 println!("HELPER kept the previous copy: {e}");
                 Ok(target)
@@ -102,8 +111,7 @@ pub(crate) fn ensure(data_dir: &Path) -> Result<PathBuf, String> {
         return Ok(target);
     }
     Err(format!(
-        "the hook helper is missing: no {} next to the app and no copy at {}",
-        HELPER_NAME,
+        "a program is missing: no {name} next to the app and no copy at {}",
         target.display()
     ))
 }

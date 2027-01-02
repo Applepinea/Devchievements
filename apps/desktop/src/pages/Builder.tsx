@@ -528,6 +528,7 @@ export default function Builder() {
               onChange={(e) => updateRow(index, { atLeast: Math.max(1, Number(e.target.value)) })}
             />
             <button
+              className="ghost"
               onClick={() => {
                 setRows((current) => current.filter((_, i) => i !== index));
                 setJsonTouched(false);
@@ -687,8 +688,8 @@ export default function Builder() {
                 {achievement.hidden ? " · " + t("hidden") : ""}
               </span>
               <span className="mono">{JSON.stringify(achievement.rule)}</span>
-              <button onClick={() => edit(achievement)}>{t("Edit")}</button>
-              <button onClick={() => void remove(achievement.id)}>{t("Delete")}</button>
+              <button className="secondary" onClick={() => edit(achievement)}>{t("Edit")}</button>
+              <button className="ghost" onClick={() => void remove(achievement.id)}>{t("Delete")}</button>
             </li>
           ))}
         </ul>
@@ -696,12 +697,12 @@ export default function Builder() {
 
       <h3>{t("Built-in achievements")}</h3>
       <p className="muted">
-        {t("A user achievement may not reuse one of these ids, and a built-in always wins a tie (spec 13.3).")}
+        {t("These come with the app.")}
       </p>
       <ul className="events">
         {builtins.map((b) => (
           <li key={b.id}>
-            <span className="kind">{b.hidden ? t("Hidden") : achievementName(b.id, b.name)}</span>
+            <span className="kind">{b.hidden ? t("Hidden achievement") : achievementName(b.id, b.name)}</span>
             <span className="muted">
               {b.hidden ? t("Unlock to reveal") : achievementDescription(b.id, b.description)}
             </span>

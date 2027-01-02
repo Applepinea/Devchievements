@@ -836,6 +836,19 @@ async fn a_refused_browser_report_is_parked_and_can_be_replayed() {
         crate::refusals::parked_count(&pool).await.expect("count"),
         0
     );
+
+    // One nobody claims does not stay forever.
+    let day = 24 * 60 * 60 * 1000;
+    for (id, at) in [("old", 0), ("recent", 80 * day), ("new", 100 * day)] {
+        crate::refusals::park(&pool, id, "someone", "github:o/r", "{}", at)
+            .await
+            .expect("park");
+    }
+    let left = crate::refusals::parked_for_login(&pool, "someone")
+        .await
+        .expect("for login");
+    let ids: Vec<&str> = left.iter().map(|r| r.event_id.as_str()).collect();
+    assert_eq!(ids, ["recent", "new"]);
 }
 
 #[tokio::test]

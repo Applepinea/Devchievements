@@ -48,6 +48,12 @@ export function retryDelayMs(attempts: number): number {
  */
 export const GIVE_UP_AFTER_MS = 30 * 24 * 60 * 60_000;
 
+/**
+ * How long a detection stays in the browser. The desktop app keeps the real record and
+ * recognises a repeat, so a page seen again after this is simply sent once more.
+ */
+export const KEEP_FOR_MS = 365 * 24 * 60 * 60_000;
+
 /** A fresh entry for a new detection, due immediately. */
 export function queued(eventId: string, now: number): OutboxEntry {
   return {

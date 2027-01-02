@@ -91,7 +91,7 @@ export default function Gallery() {
               data-testid={"achievement-" + item.id}
             >
               <div className="row spread">
-                <strong>{revealed ? nameOf(item) : t("Hidden")}</strong>
+                <strong>{revealed ? nameOf(item) : t("Hidden achievement")}</strong>
                 <span>
                   {item.source === "user" ? <span className="badge">{t("yours")}</span> : null}
                   {item.unlocked && !item.viewed ? (

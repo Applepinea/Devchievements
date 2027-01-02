@@ -18,7 +18,7 @@
 
 import { forward, query, type DesktopSnapshot } from "../../src/bridge.ts";
 import { extract } from "../../src/github/extract.ts";
-import { flush, queued, summarise, type Attempt } from "../../src/outbox.ts";
+import { flush, KEEP_FOR_MS, queued, summarise, type Attempt } from "../../src/outbox.ts";
 import { normaliseSettings, type ExtensionSettings } from "../../src/settings.ts";
 import { IndexedDbEventStore, IndexedDbOutboxStore } from "../../src/storage/idb.ts";
 import type {
@@ -233,6 +233,11 @@ export default defineBackground(() => {
     if (alarm.name === FLUSH_ALARM) void flushOutbox();
   });
   // The browser starting is also when the desktop app is most likely to be back.
-  chrome.runtime.onStartup.addListener(() => void flushOutbox());
+  chrome.runtime.onStartup.addListener(() => {
+    void outbox
+      .prune(now() - KEEP_FOR_MS)
+      .catch((error: unknown) => console.warn("[devchievements] cleanup failed", error))
+      .then(flushOutbox);
+  });
   console.info("[devchievements] service worker ready");
 });

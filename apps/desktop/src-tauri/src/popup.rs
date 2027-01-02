@@ -19,16 +19,6 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 /// Identifier prefix, so popups never collide with the settings window.
 const PREFIX: &str = "notify";
 
-/// How long a popup stays before closing itself.
-const LIFETIME: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Fallback size, used when no style is configured.
-///
-/// The live size comes from the user's PopupStyle (spec 21); these exist so the
-/// popup still has sane dimensions if the settings file cannot be read.
-const FALLBACK_WIDTH: f64 = 364.0;
-const FALLBACK_HEIGHT: f64 = 88.0;
-
 /// Everything a popup needs to render.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,23 +72,30 @@ pub struct PopupRender {
     pub animation_ms: u32,
     /// Background blur radius in logical pixels.
     pub blur: u32,
+    /// How long the popup stays, in milliseconds.
+    pub display_ms: u32,
+    /// The language setting. The popup is a window of its own and has no other way to
+    /// learn it before its first frame.
+    pub language: String,
 }
 
-impl From<&devchievements_themes::PopupStyle> for PopupRender {
-    fn from(style: &devchievements_themes::PopupStyle) -> Self {
+impl PopupRender {
+    fn new(style: &devchievements_themes::PopupStyle, language: &str) -> Self {
         PopupRender {
             radius: style.corner_radius,
             icon_size: style.icon_size,
             opacity: style.opacity_percent,
             animation_ms: style.animation_ms,
             blur: style.background_blur,
+            display_ms: style.display_seconds.max(1) * 1000,
+            language: language.to_string(),
         }
     }
 }
 
 impl Default for PopupRender {
     fn default() -> Self {
-        PopupRender::from(&devchievements_themes::PopupStyle::default())
+        PopupRender::new(&devchievements_themes::PopupStyle::default(), "system")
     }
 }
 
@@ -175,21 +172,19 @@ pub fn asset_image_url(name: &str) -> Option<String> {
 pub fn show(app: &AppHandle, payload: &PopupPayload, counter: u64) -> Result<(), String> {
     let label = format!("{PREFIX}-{counter}");
 
+    // Appearance comes from the user's settings (spec 21), already clamped by the
+    // themes crate, so a hand-edited file cannot place the popup off-screen.
+    let settings = crate::settings::Settings::load(&crate::settings_path());
+    let style = settings.popup;
+    // Fill the appearance into the payload before it is serialised: the page reads
+    // everything from the fragment so it can draw on its first frame.
+    let mut payload = payload.clone();
+    payload.style = PopupRender::new(&style, &settings.language);
+
     // The payload travels in the fragment so the page needs no IPC round trip before
     // it can draw; a popup that flashes empty is worse than one that appears late.
     let encoded = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     let url = format!("index.html#popup?data={}", urlencoding(&encoded));
-
-    // Translucency is wanted (the popup floats over whatever the user is doing) but
-    // it is the first thing that can fail on a given GPU or theme, so a failure here
-    // falls back to an opaque window instead of losing the notification entirely.
-    // Appearance comes from the user's settings (spec 21), already clamped by the
-    // themes crate, so a hand-edited file cannot place the popup off-screen.
-    let style = crate::settings::Settings::load(&crate::settings_path()).popup;
-    // Fill the appearance into the payload before it is serialised: the page reads
-    // everything from the fragment so it can draw on its first frame.
-    let mut payload = payload.clone();
-    payload.style = PopupRender::from(&style);
     println!(
         "POPUP icon_url={}",
         payload.icon_url.as_deref().unwrap_or("none")
@@ -206,6 +201,9 @@ pub fn show(app: &AppHandle, payload: &PopupPayload, counter: u64) -> Result<(),
     let (width, height) = style.window_size();
     let size = (f64::from(width), f64::from(height));
 
+    // Translucency is wanted (the popup floats over whatever the user is doing) but
+    // it is the first thing that can fail on a given GPU or theme, so a failure here
+    // falls back to an opaque window instead of losing the notification entirely.
     let window = build_window(app, &label, &url, true, size)
         .or_else(|_| build_window(app, &label, &url, false, size))
         .map_err(|e| e.to_string())?;

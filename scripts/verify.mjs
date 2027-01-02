@@ -145,6 +145,20 @@ function main() {
     console.log("SKIP  desktop-ui-build    (vite not installed)");
   }
 
+  // Extension (optional: needs node_modules). Before the desktop app, which bundles it.
+  const extDir = path.join(repoRoot, "apps", "extension");
+  const wxt = path.join(repoRoot, "node_modules", "wxt", "bin", "wxt.mjs");
+  if (fs.existsSync(wxt)) {
+    step("extension-test", process.execPath, ["--test", "src/**/*.test.ts"], extDir);
+    step("extension-build", process.execPath, [wxt, "build"], extDir);
+  } else {
+    results.push({ name: "extension-build", ok: null, skipped: "wxt not installed (run: pnpm install --ignore-scripts)" });
+    console.log("SKIP  extension-build      (wxt not installed)");
+  }
+
+  // The app bundles these two programs, and its build fails without them.
+  step("build-bundled", cargo, ["build", "--release", "-p", "devchievements-helper", "-p", "devchievements-native-host"]);
+
   const desktopWrapper = path.join(repoRoot, "scripts", "dev", "build-desktop.bat");
   const vcvarsall = "C:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build\\vcvarsall.bat";
   if (fs.existsSync(desktopWrapper) && fs.existsSync(vcvarsall)) {
@@ -161,22 +175,6 @@ function main() {
       skipped: "MSVC Build Tools not found; the desktop app cannot be built on this machine",
     });
     console.log("SKIP  desktop-build        (MSVC Build Tools not found)");
-  }
-
-  // 3. Extension (optional: needs node_modules)
-  const extDir = path.join(repoRoot, "apps", "extension");
-  const wxt = path.join(repoRoot, "node_modules", "wxt", "bin", "wxt.mjs");
-  if (fs.existsSync(wxt)) {
-    step("extension-build", process.execPath, [wxt, "build"], extDir);
-
-  // Fast unit tests for the browser-side rules. They run before the build because
-  // a broken rule should fail in seconds, not after a bundle is produced.
-  const extTests = path.join(repoRoot, "apps", "extension", "src");
-  if (fs.existsSync(extTests)) {
-    step("extension-test", process.execPath, ["--test", "src/**/*.test.ts"], path.join(repoRoot, "apps", "extension"));
-  }  } else {
-    results.push({ name: "extension-build", ok: null, skipped: "wxt not installed (run: pnpm install --ignore-scripts)" });
-    console.log("SKIP  extension-build      (wxt not installed)");
   }
 
   const failed = results.filter((r) => r.ok === false);

@@ -874,9 +874,27 @@ pub fn complete_onboarding() -> Result<(), String> {
 pub fn open_data_folder() -> Result<(), String> {
     let dir = default_data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    show_folder(&dir)
+}
+
+/// Whether this build comes with the browser extension.
+#[tauri::command]
+pub fn includes_extension() -> bool {
+    crate::browser_link::extension_folder().is_some()
+}
+
+/// Open the folder to choose under "Load unpacked" in the browser.
+#[tauri::command]
+pub fn open_extension_folder() -> Result<(), String> {
+    let folder = crate::browser_link::extension_folder()
+        .ok_or("this version does not include the browser extension")?;
+    show_folder(&folder)
+}
+
+fn show_folder(dir: &std::path::Path) -> Result<(), String> {
     // Opening a folder is a shell action, not something to reimplement.
     std::process::Command::new("explorer.exe")
-        .arg(&dir)
+        .arg(dir)
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())

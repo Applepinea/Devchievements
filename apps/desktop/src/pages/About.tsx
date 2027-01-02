@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { backupDatabase, getAbout, type AboutView } from "../ipc";
+import { InstallExtension } from "../components/InstallExtension";
 import { bytes, channel, dateTime } from "../format";
 import { t, tf } from "../i18n";
 
@@ -38,7 +39,7 @@ export default function About() {
       <p className="muted">{tf("Companion {version}", { version: data.version })}</p>
 
       <h3>{t("Privacy")}</h3>
-      <p className="muted">{data.privacyDisclaimer}</p>
+      <p className="muted">{t(data.privacyDisclaimer)}</p>
 
       <h3>{t("Capabilities")}</h3>
       <dl className="stats">
@@ -91,11 +92,12 @@ export default function About() {
       <ul className="list">
         {data.needsExtension.map((feature) => (
           <li key={feature} className="row spread">
-            <span>{feature}</span>
+            <span>{t(feature)}</span>
             <span className="muted">{t("needs extension")}</span>
           </li>
         ))}
       </ul>
+      <InstallExtension />
 
       <h3>{t("Sounds")}</h3>
       <p className="muted">{data.sounds.join(", ")}</p>

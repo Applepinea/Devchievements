@@ -125,12 +125,43 @@ button {
   font: inherit;
 }
 button.ghost { background: transparent; color: var(--muted); }
+button.secondary { background: #262b35; color: var(--text); border: 1px solid #343a46; padding: 6px 13px; }
+button.secondary:hover { background: #2e3440; }
 button:disabled { opacity: .6; cursor: default; }
+
+input.path { flex: 1 1 240px; max-width: 420px; }
+
+select, textarea {
+  background: var(--panel);
+  border: 1px solid #2a2f38;
+  border-radius: 6px;
+  color: var(--text);
+  font: inherit;
+  min-width: 0;
+  max-width: 100%;
+  padding: 7px 10px;
+}
+textarea {
+  display: block;
+  width: 100%;
+  min-height: 220px;
+  margin-bottom: 10px;
+  resize: vertical;
+  font: 12.5px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.steps { color: var(--muted); margin: 4px 0 12px; padding-left: 20px; display: grid; gap: 4px; }
+
+/* One line per entry: a name, what it means, and its details or actions. */
+.events { list-style: none; padding: 0; margin: 0 0 12px; display: grid; gap: 6px; }
+.events li { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.events li > .kind { flex: 0 0 150px; }
+.events li > .muted { flex: 1 1 200px; margin: 0; }
 
 .list { list-style: none; padding: 0; margin: 0 0 10px; display: grid; gap: 8px; }
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
 .row.spread { justify-content: space-between; }
+.row > .muted, .row > p { margin: 0; }
 
 button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible {
   outline: 2px solid #8ab0ff;
@@ -219,7 +250,7 @@ html, body { margin: 0; height: 100%; background: transparent; }
   overflow: hidden;
   animation:
     popup-in var(--popup-anim, 240ms) cubic-bezier(.2, .8, .3, 1) both,
-    popup-out 420ms ease-in 4.4s both;
+    popup-out 420ms ease-in var(--popup-leave, 4.4s) both;
   backdrop-filter: blur(var(--popup-blur, 0px));
   -webkit-backdrop-filter: blur(var(--popup-blur, 0px));
 }

@@ -40,7 +40,11 @@ pub struct UnlinkedLogin {
     pub last_received_at: i64,
 }
 
-/// Park a refused report. Repeats of the same event id are ignored.
+/// How long a refused report waits for its account to be linked. Most are other people's
+/// activity, which has no reason to stay.
+const KEEP_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+
+/// Park a refused report, and drop those nobody claimed in time. Repeats of the same event id are ignored.
 pub async fn park(
     pool: &SqlitePool,
     event_id: &str,
@@ -49,6 +53,10 @@ pub async fn park(
     payload: &str,
     now_ms: i64,
 ) -> StorageResult<()> {
+    sqlx::query("DELETE FROM browser_reports_rejected WHERE received_at < ?")
+        .bind(now_ms.saturating_sub(KEEP_MS))
+        .execute(pool)
+        .await?;
     sqlx::query(
         "INSERT OR IGNORE INTO browser_reports_rejected
             (event_id, login, repository_id, payload, received_at)

@@ -5,7 +5,6 @@ import {
   getSettings,
   importHistory,
   onboardingStatus,
-  openDataFolder,
   openExternal,
   saveSettings,
   type Dependency,
@@ -14,7 +13,9 @@ import {
   type SettingsView,
   uiReady,
 } from "../ipc";
+import { InstallExtension } from "../components/InstallExtension";
 import { t, tf } from "../i18n";
+import FolderField from "../components/FolderField";
 import InstallHooks from "../components/InstallHooks";
 
 // Spec 25: the first run explains what the companion needs and why. It is a
@@ -278,11 +279,7 @@ export default function Welcome({
             {t("Optional. Past commits can be counted too, at their original dates. Imports are silent and can be repeated safely.")}
           </p>
           <div className="row">
-            <input
-              value={importPath}
-              onChange={(e) => setImportPath(e.target.value)}
-              placeholder={t("C:\\path\\to\\repo")}
-            />
+            <FolderField value={importPath} onChange={setImportPath} />
             <button onClick={() => void runImport()} disabled={importing}>
               {importing ? t("Importing...") : t("Import")}
             </button>
@@ -302,17 +299,12 @@ export default function Welcome({
           <p className="muted">
             {t("Optional. The companion already counts your local Git commits. The extension adds what only a browser can see: pull requests, releases and issues on GitHub.")}
           </p>
+          <InstallExtension />
           <p className="muted">
-            {t("It is not in a store yet, so it is installed by hand: open edge://extensions or chrome://extensions, turn on Developer mode, choose Load unpacked, and pick the extension folder that ships with this app.")}
-          </p>
-          <p className="muted">
-            {t("Everything stays local either way: the extension reports to this app on this machine, and nothing is uploaded.")}
+            {t("The extension reports only to this app on this computer. Nothing is uploaded.")}
           </p>
           <div className="row">
-            <button className="ghost" onClick={() => void openDataFolder()}>
-              {t("Open the data folder")}
-            </button>
-            <button onClick={() => setStep("done")}>{t("Done")}</button>
+            <button onClick={() => setStep("done")}>{t("Continue")}</button>
           </div>
           <button className="ghost" onClick={() => void finish()}>
             {t("Skip for now")}

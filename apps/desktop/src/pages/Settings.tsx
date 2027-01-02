@@ -31,6 +31,7 @@ import {
   type UnlinkedLogin,
 } from "../ipc";
 import { t, tf } from "../i18n";
+import { pickFile } from "../pick";
 
 /**
  * Edits that were on screen when the user left this page.
@@ -80,32 +81,7 @@ function AddExclusion({ onAdd }: { onAdd: (id: string) => void }) {
   );
 }
 
-/**
- * Ask the OS for a file path.
- *
- * The dialog plugin's JS API is a separate package; calling the command it exposes
- * keeps this file free of another dependency.
- */
-async function openFileDialog(extensions: string[] = ["png", "jpg", "jpeg", "webp", "svg", "wav", "mp3", "ogg"]): Promise<string | null> {
-  const w = window as unknown as {
-    __TAURI_INTERNALS__?: { invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> };
-  };
-  const api = w.__TAURI_INTERNALS__;
-  if (!api) return null;
-  try {
-    const picked = await api.invoke<{ path?: string } | null>("plugin:dialog|open", {
-      options: {
-        multiple: false,
-        filters: [{ name: "Supported files", extensions }],
-      },
-    });
-    // The plugin returns a string on some versions and { path } on others.
-    if (typeof picked === "string") return picked;
-    return picked?.path ?? null;
-  } catch {
-    return null;
-  }
-}
+const ASSET_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "svg", "wav", "mp3", "ogg"];
 
 export default function Settings() {
   const [settings, setSettings] = useState<SettingsView | null>(null);
@@ -178,7 +154,7 @@ export default function Settings() {
   );
 
   const importThemeFile = useCallback(async () => {
-    const picked = await openFileDialog(["json"]);
+    const picked = await pickFile(["json"]);
     if (!picked) return;
     await runThemeAction(() => importTheme(picked), t("Theme imported"));
   }, [runThemeAction]);
@@ -250,7 +226,7 @@ export default function Settings() {
   };
 
   const pickSound = async () => {
-    const chosen = await openFileDialog(["wav"]);
+    const chosen = await pickFile(["wav"]);
     if (!chosen) return;
     try {
       await importSound(chosen);
@@ -281,7 +257,7 @@ export default function Settings() {
 
   const pickAsset = async () => {
     // The dialog picks a path; validation happens in Rust.
-    const chosen = await openFileDialog();
+    const chosen = await pickFile(ASSET_EXTENSIONS);
     if (!chosen) return;
     try {
       await importAsset(chosen);
@@ -591,8 +567,8 @@ export default function Settings() {
         ))}
       </ul>
       <div className="row">
-        <button onClick={() => void importThemeFile()}>{t("Import theme…")}</button>
-        <button onClick={() => void exportThemeFile()}>{t("Export theme…")}</button>
+        <button className="secondary" onClick={() => void importThemeFile()}>{t("Import theme…")}</button>
+        <button className="secondary" onClick={() => void exportThemeFile()}>{t("Export theme…")}</button>
         <button onClick={() => void runThemeAction(resetTheme, t("Default theme restored"))}>
           {t("Restore default")}
         </button>
@@ -739,10 +715,10 @@ export default function Settings() {
 
       <h3 id="settings-sounds">{t("Sounds")}</h3>
       <p className="muted">
-        {t("Available sounds. Import a WAV to replace one: a file named after a slot (for example commitment) becomes selectable, and an override pointing at it is what actually changes playback.")}
+        {t("Available sounds. Import a WAV, MP3 or Ogg file and it can be chosen below for each kind of notification.")}
       </p>
       <div className="row">
-        <button onClick={() => void pickSound()}>{t("Import sound…")}</button>
+        <button className="secondary" onClick={() => void pickSound()}>{t("Import sound…")}</button>
         <span className="notice">{soundNotice}</span>
       </div>
       <p className="tiny">{sounds.join(" · ") || t("No sounds found.")}</p>
@@ -752,7 +728,7 @@ export default function Settings() {
       </p>
       <div className="row" data-testid="sound-preview">
         {previewSlots.map((slot) => (
-          <button key={slot} onClick={() => void playPreview(slot)}>
+          <button className="secondary" key={slot} onClick={() => void playPreview(slot)}>
             {slot}
           </button>
         ))}
@@ -764,7 +740,7 @@ export default function Settings() {
         {t("Images and sounds you import. Each file is checked against its actual bytes before it is stored: a renamed document is refused, and an SVG that could run code is rejected rather than sanitised.")}
       </p>
       <div className="row">
-        <button onClick={() => void pickAsset()}>{t("Import file…")}</button>
+        <button className="secondary" onClick={() => void pickAsset()}>{t("Import file…")}</button>
         <span className="notice">{assetNotice}</span>
       </div>
       {assets.length === 0 ? (
@@ -789,15 +765,6 @@ export default function Settings() {
       <p className="muted">
         {t("These affect your dashboard and ordinary statistics only. Built-in achievements keep counting everything: excluding a repository here never takes an achievement away.")}
       </p>
-
-      <label className="row">
-        <input
-          type="checkbox"
-          checked={settings.filters.include_merges}
-          onChange={(e) => update({ filters: { ...settings.filters, include_merges: e.target.checked } })}
-        />
-        <span>{t("Count merge commits")}</span>
-      </label>
 
       <label className="row">
         <input
@@ -894,9 +861,6 @@ export default function Settings() {
       </p>
 
       <h3>{t("Run mode")}</h3>
-      <p className="muted">
-        <strong>{settings.runMode}</strong>
-      </p>
       <p className="muted">
         {t("Browser-based features (pull requests, releases, issues) need the extension; in Desktop Only they are listed as unavailable rather than hidden.")}
       </p>

@@ -35,7 +35,9 @@ Devchievements 观察你本机的 Git 活动（以及浏览器扩展上报的 Gi
 
 **怎么卸载，数据在哪？** 从 Windows 的「应用」里卸载。数据保留在 `%LOCALAPPDATA%\devchievements`，要彻底清除就手动删掉这个文件夹。仓库里的 Hook 不会自动移除，但删掉该文件夹后它会静默退出，不影响提交。
 
-**浏览器扩展怎么装？** 安装包里还没有扩展，目前需要从源码构建、手动加载，并运行 `node scripts/dev/register-native-host.mjs`。不装扩展不影响本地 Git 成就。
+**浏览器扩展怎么装？** 安装包自带，支持 Chrome 和 Edge。扩展还没上架，要手动加载：打开 `chrome://extensions` 或 `edge://extensions`，开启开发人员模式，选「加载解压缩的扩展」，指向「关于」页能打开的那个扩展文件夹。不装扩展不影响本地 Git 成就。
+
+**怎么更新？** 下载新版安装包直接安装，数据和设置保留。
 
 ---
 
@@ -180,8 +182,8 @@ node scripts/verify.mjs
 它依次跑 fmt / clippy / test / build / build-wasm / 桌面端类型检查 / 桌面端前端构建 /
 桌面端 Rust 构建 / 扩展构建 / 扩展单元测试，日志写入 `.verify/`。
 
-最近一次在 Windows 上的完整实测是 2026-11-20 01:30（10 个步骤全部 PASS）。2026-12-14 的改动在 Linux 上
-跑通了 workspace 的 Rust 测试、桌面 crate 的类型检查与设置单测、两个前端的类型检查与构建、扩展单元测试；
+最近一次在 Windows 上的完整实测是 2026-11-20 01:30（10 个步骤全部 PASS）。之后的改动（最近一次 2027-01-02）只在 Linux 上
+跑通了 workspace 的 Rust 测试、桌面 crate 的单元测试与 Windows 目标的 clippy、两个前端的类型检查与构建、扩展单元测试；
 **需要在 Windows 上重跑 `verify.mjs` 与 e2e 才算平台验证**（见 STATUS）。
 
 另有真实的端到端脚本（真二进制、真数据库、真窗口），见 `scripts/e2e/`，例如：

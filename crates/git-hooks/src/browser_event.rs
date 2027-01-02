@@ -18,6 +18,13 @@ use devchievements_events::{
     SourceConfidence,
 };
 
+/// The browser's name for the extension that ships with the app, and the only caller the
+/// native messaging host accepts. It follows from `apps/extension/extension-key.pub`.
+pub const EXTENSION_ORIGIN: &str = "chrome-extension://gfgbmedanlpminnlbbdefojbgphoekbj/";
+
+/// The name the extension asks the browser to connect to.
+pub const NATIVE_HOST_NAME: &str = "com.devchievements.host";
+
 /// The kind of activity the extension reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserActivity {

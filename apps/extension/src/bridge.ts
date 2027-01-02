@@ -76,6 +76,9 @@ export function payloadFor(event: BrowserEvent): Record<string, unknown> {
   }
 }
 
+/** The host answers in milliseconds; one that does not must not block the queue. */
+const HOST_TIMEOUT_MS = 15_000;
+
 /**
  * Forward one event to the desktop companion.
  *
@@ -96,6 +99,7 @@ export function forward(event: BrowserEvent): Promise<BridgeOutcome> {
     const finish = (outcome: BridgeOutcome) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       try {
         port.disconnect();
       } catch {
@@ -103,6 +107,10 @@ export function forward(event: BrowserEvent): Promise<BridgeOutcome> {
       }
       resolve(outcome);
     };
+    const timer = setTimeout(
+      () => finish({ delivered: false, reason: "the host did not answer" }),
+      HOST_TIMEOUT_MS,
+    );
 
     // connectNative does not report failure synchronously: the port dies instead.
     port.onDisconnect.addListener(() => {
@@ -194,6 +202,7 @@ export function query(): Promise<SnapshotOutcome> {
     const finish = (outcome: SnapshotOutcome) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       try {
         port.disconnect();
       } catch {
@@ -201,6 +210,10 @@ export function query(): Promise<SnapshotOutcome> {
       }
       resolve(outcome);
     };
+    const timer = setTimeout(
+      () => finish({ snapshot: null, reason: "the host did not answer" }),
+      HOST_TIMEOUT_MS,
+    );
     port.onDisconnect.addListener(() => {
       finish({
         snapshot: null,

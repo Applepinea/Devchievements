@@ -77,7 +77,8 @@ you installed it in are listed in `settings.json`.
 The optional browser extension for GitHub reads the pages you are already looking at
 on github.com — specifically, pull requests and releases you can see — and passes a
 summary to the desktop application on your computer. It does not upload anything to a
-server, and the desktop application works without it.
+server, and the desktop application works without it. Reports about
+accounts you have not linked as yours are never counted, and are deleted after 90 days.
 
 ## Privacy Mode
 

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import FolderField from "./FolderField";
 import { installHooks } from "../ipc";
 import { t, tf } from "../i18n";
 
@@ -44,15 +45,10 @@ export default function InstallHooks({
   return (
     <>
       <div className="row">
-        <input
-          value={folder}
-          aria-label={t("Repository folder")}
-          onChange={(e) => {
-            setFolder(e.target.value);
-            setShared(null);
-          }}
-          placeholder={t("C:\\path\\to\\repo")}
-        />
+        <FolderField value={folder} onChange={(path) => {
+          setFolder(path);
+          setShared(null);
+        }} />
         <button onClick={() => void run(false)} disabled={disabled || busy}>
           {t("Install")}
         </button>

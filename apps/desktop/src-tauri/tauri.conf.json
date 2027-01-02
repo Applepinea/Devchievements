@@ -35,10 +35,13 @@
       "nsis"
     ],
     "icon": [
+      "icons/32x32.png",
       "icons/icon.ico"
     ],
     "resources": {
       "../../../target/release/devch-helper.exe": "./devch-helper.exe",
+      "../../../target/release/devchievements-native-host.exe": "./devchievements-native-host.exe",
+      "../../extension/.output/chrome-mv3/": "extension/",
       "../assets/sounds/*.wav": "sounds/"
     },
     "windows": {

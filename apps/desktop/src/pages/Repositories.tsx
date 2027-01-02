@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { getRepositories, importHistory, type RepositoryEntry } from "../ipc";
 import { dateTime } from "../format";
 import { t, tf } from "../i18n";
+import FolderField from "../components/FolderField";
 import WatchedRepositories from "../components/WatchedRepositories";
 
 // Names are aliases: the storage layer never hands the real identifier to the UI
@@ -58,11 +59,7 @@ export default function Repositories() {
         {t("Point at a repository folder to import its past commits. Imports are silent and repeatable; already known commits are skipped.")}
       </p>
       <div className="row">
-        <input
-          value={folder}
-          placeholder={t("C:\\path\\to\\repo")}
-          onChange={(e) => setFolder(e.target.value)}
-        />
+        <FolderField value={folder} onChange={setFolder} />
         <button onClick={() => void runImport()} disabled={busy}>
           {busy ? t("Working...") : t("Import")}
         </button>

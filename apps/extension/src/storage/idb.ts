@@ -58,7 +58,11 @@ function open(): Promise<IDBDatabase> {
       };
       resolve(db);
     };
-    request.onerror = () => reject(request.error);
+    request.onerror = () => {
+      // Remembering the failure would break storage until the worker restarts.
+      opening = null;
+      reject(request.error);
+    };
   });
   return opening;
 }
@@ -162,6 +166,22 @@ export class IndexedDbOutboxStore implements OutboxStore {
       const req = db.transaction(OUTBOX, "readonly").objectStore(OUTBOX).getAll();
       req.onsuccess = () => resolve(req.result as OutboxEntry[]);
       req.onerror = () => reject(req.error);
+    });
+  }
+
+  /** Delete entries queued before `cutoff`, together with their events. */
+  async prune(cutoff: number): Promise<number> {
+    const expired = (await this.all()).filter((entry) => entry.queuedAt < cutoff);
+    if (expired.length === 0) return 0;
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORE, OUTBOX], "readwrite");
+      for (const entry of expired) {
+        tx.objectStore(STORE).delete(entry.eventId);
+        tx.objectStore(OUTBOX).delete(entry.eventId);
+      }
+      tx.oncomplete = () => resolve(expired.length);
+      tx.onabort = () => reject(tx.error);
     });
   }
 }

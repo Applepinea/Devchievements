@@ -12,7 +12,7 @@
 //! file or a muted device must never disturb ingestion, so every path returns and the
 //! caller logs.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use devchievements_sound::{select, SoundOverrides, SoundRequest, SoundSelection};
 
@@ -105,11 +105,6 @@ fn rank_from(name: &str) -> Option<devchievements_sound::DailyRank> {
         "legendary" => Some(DailyRank::Legendary),
         _ => None,
     }
-}
-
-/// Choose a sound without playing it, with no user overrides.
-fn choose(request: &SoundRequest) -> SoundSelection {
-    select(request, &SoundOverrides::new(), &available())
 }
 
 /// Scale 16-bit PCM samples by a volume in 0-100.
@@ -306,8 +301,9 @@ pub fn wait_for_playback(started: std::time::Instant, duration_ms: Option<u64>) 
     }
 }
 
-/// Length of the buffer currently held for playback, for tests and diagnostics.
-pub fn playing_len() -> usize {
+/// Length of the buffer currently held for playback.
+#[cfg(test)]
+fn playing_len() -> usize {
     match PLAYING.lock() {
         Ok(guard) => guard.as_ref().map_or(0, |b| b.len()),
         Err(poisoned) => poisoned.into_inner().as_ref().map_or(0, |b| b.len()),
@@ -605,45 +601,6 @@ pub fn preview_slots() -> Vec<String> {
     ]
 }
 
-pub fn play_for(request: &SoundRequest) -> SoundSelection {
-    let selection = choose(request);
-    let file = sounds_dir().join(format!("{}.wav", selection.sound));
-    play_file(&file);
-    selection
-}
-
-#[cfg(windows)]
-fn play_file(path: &Path) {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
-
-    if !path.exists() {
-        return;
-    }
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // Asynchronous so a notification never delays the drain loop.
-    let ok = unsafe {
-        PlaySoundW(
-            windows::core::PCWSTR(wide.as_ptr()),
-            None,
-            SND_FILENAME | SND_ASYNC | SND_NODEFAULT,
-        )
-    };
-    if !ok.as_bool() {
-        // Not fatal: the device may be muted or absent.
-        eprintln!("sound: playback failed for {}", path.display());
-    }
-}
-
-#[cfg(not(windows))]
-fn play_file(_path: &Path) {
-    // No playback layer outside Windows for now.
-}
-
 #[cfg(test)]
 mod playback_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -667,7 +624,7 @@ mod playback_tests {
         out.extend_from_slice(&16u16.to_le_bytes());
         out.extend_from_slice(b"data");
         out.extend_from_slice(&data_len.to_le_bytes());
-        out.extend(std::iter::repeat(0u8).take(data_len as usize));
+        out.extend(std::iter::repeat_n(0u8, data_len as usize));
         out
     }
 

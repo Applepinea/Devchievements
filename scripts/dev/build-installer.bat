@@ -79,10 +79,14 @@ if not exist "%TAURI_SIGNING_PRIVATE_KEY%" (
   echo Generate one with: "%CARGO_HOME%\bin\cargo.exe" tauri signer generate -w "%TAURI_SIGNING_PRIVATE_KEY%"
   exit /b 6
 )
-REM The helper is a bundle resource; build it first so the path exists.
+REM The programs and the extension are bundle resources; build them first so the paths exist.
 cd /d "%~dp0..\.."
-"%CARGO_HOME%\bin\cargo.exe" build --release -p devchievements-helper
+"%CARGO_HOME%\bin\cargo.exe" build --release -p devchievements-helper -p devchievements-native-host
 if errorlevel 1 exit /b 3
+pushd apps\extension
+node "%~dp0..\..\node_modules\wxt\bin\wxt.mjs" build
+if errorlevel 1 exit /b 8
+popd
 REM Built-in sounds are resolved next to the executable. The bundle maps them in
 REM through tauri.conf.json; this copy makes a plain release run (no installer)
 REM behave the same, which is how the sounds went missing before: only the debug

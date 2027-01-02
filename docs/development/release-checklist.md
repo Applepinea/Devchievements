@@ -2,7 +2,9 @@
 
 标「你」的只能由仓库所有者完成。
 
-## 1. 更新签名密钥（你）
+## 1. 更新签名密钥（你，可选）
+
+1.0.0 没有应用内更新，不配密钥也能发布，只是不生成 `.sig` 和 `latest.json`。打算以后支持应用内更新时再做：
 
 1. 在仓库外生成一对发布密钥：`cargo tauri signer generate -w <仓库外路径>/devchievements-release.key`。
    不要用本机的开发密钥，它的口令写在仓库里。
@@ -11,7 +13,7 @@
    - `TAURI_SIGNING_PRIVATE_KEY`
    - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
 
-公钥和私钥必须配对，否则已安装的版本会拒绝更新。1.0.0 发出后再换公钥，老用户就收不到自动更新。
+公钥和私钥必须配对，否则已安装的版本会拒绝更新。
 
 ## 2. 在 Windows 上验证（你）
 
@@ -26,15 +28,15 @@
 
 ## 4. 流水线自动完成
 
-`release.yml` 会跑检查、构建 NSIS 安装包、生成更新签名和 `latest.json`，并建立**草稿**发布。
+`release.yml` 会跑检查、构建 NSIS 安装包（含浏览器扩展与通信程序），附上扩展 zip 和 `SHA256SUMS.txt`，并建立**草稿**发布。配了签名密钥时还会有 `.sig` 和 `latest.json`。
 
 ## 5. 公开（你）
 
 1. 从草稿下载安装包，在干净的 Windows 上装一次。
-2. 确认附件里有安装包、`.sig` 和 `latest.json`。
+2. 确认附件里有安装包、扩展 zip 和 `SHA256SUMS.txt`。
 3. 把 `CHANGELOG.md` 里的「未发布」改成日期，再公开草稿。
 
 ## 已知影响
 
 - 没有 Authenticode 证书，SmartScreen 会提示。更新签名 `.sig` 不能替代它。
-- 应用内更新的真实下载与安装尚未在 Windows 上验证。
+- 没有应用内更新，用户下载新安装包覆盖安装。

@@ -344,6 +344,8 @@ export const resetOnboarding = () => invoke<void>("reset_onboarding");
 export const completeOnboarding = () => invoke<void>("complete_onboarding");
 export const showPreview = () => invoke<void>("show_popup_preview");
 export const openDataFolder = () => invoke<void>("open_data_folder");
+export const includesExtension = () => invoke<boolean>("includes_extension");
+export const openExtensionFolder = () => invoke<void>("open_extension_folder");
 export const clearData = () => invoke<void>("clear_data");
 export interface StoredAsset {
   name: string;

@@ -65,6 +65,8 @@ macro_rules! app_commands {
             commands::preview_sound,
             commands::preview_sound_slots,
             commands::open_data_folder,
+            commands::includes_extension,
+            commands::open_extension_folder,
             commands::clear_data,
             commands::open_window,
             commands::popup_painted,
@@ -206,7 +208,7 @@ mod output_streams {
             // panicking here, because the caller may never print.
             return;
         };
-        let handle = file.as_raw_handle() as *mut core::ffi::c_void;
+        let handle = file.as_raw_handle();
         // Safety: the handle stays valid for the process lifetime because the File
         // is leaked below, and SetStdHandle only stores it.
         unsafe {
@@ -221,6 +223,7 @@ mod output_streams {
 
 pub(crate) mod audio;
 mod autostart;
+mod browser_link;
 mod commands;
 mod files;
 mod local_helper;
@@ -245,11 +248,6 @@ use tauri::tray::TrayIconBuilder;
 /// Privacy mode as a process-wide flag: the tray menu writes it and the drain
 /// thread reads it, and neither should have to own a lock for that.
 pub(crate) static PRIVACY_MODE: AtomicU8 = AtomicU8::new(0);
-
-/// Whether a system notification has been demonstrated to work: 0 unknown,
-/// 1 works, 2 does not. Probing lazily avoids a test toast at every startup,
-/// and remembering the failure stops the log filling with the same error.
-pub(crate) static NOTIFICATION_STATE: AtomicU8 = AtomicU8::new(0);
 
 /// Set by the page once it has rendered, so a smoke test can wait for real
 /// evidence instead of a fixed sleep.
@@ -480,36 +478,6 @@ impl DeliverySink for DesktopSink {
     }
 }
 
-/// Show a toast, probing the capability the first time and remembering the answer.
-///
-/// Spec 29.1 requires the product to know what the platform can do rather than
-/// assuming it. The first notification is the probe: if Windows accepts it the
-/// capability becomes Native, and if it does not, later notifications take the
-/// documented degradation path instead of repeating a failing call.
-fn report_toast(tag: &str, title: &str, body: &str) {
-    match NOTIFICATION_STATE.load(Ordering::Relaxed) {
-        // Already demonstrated not to work on this host.
-        2 => {
-            println!("NOTIFY skipped tag={tag} channel=in-app-only");
-            return;
-        }
-        _ => {}
-    }
-
-    match toast::show(title, body, tag) {
-        Ok(()) => {
-            NOTIFICATION_STATE.store(1, Ordering::Relaxed);
-            println!("NOTIFY shown tag={tag}");
-        }
-        Err(e) => {
-            NOTIFICATION_STATE.store(2, Ordering::Relaxed);
-            // Reported once per process, not once per event.
-            println!("NOTIFY unavailable tag={tag} reason={e}");
-            println!("NOTIFY degraded channel=in-app-only (spec 29.1 fallback chain)");
-        }
-    }
-}
-
 /// Map the notification rarity onto the sound crate's mirror type.
 ///
 /// Separate enums on purpose: the sound crate must not depend on the notification
@@ -527,25 +495,17 @@ fn to_sound_rarity(rarity: devchievements_notifications::Rarity) -> SoundRarity 
 
 /// Build the capability set from what has actually been demonstrated.
 ///
-/// Only two things are certain in-process: the tray exists (we created it) and a
-/// system notification either has or has not worked. Everything else stays
-/// Unverified -- spec 29.1 forbids claiming more than was measured.
+/// Only two things are certain in-process: the tray exists (we created it) and the
+/// popup window opens. Everything else stays Unverified -- spec 29.1 forbids claiming more than was measured.
 pub(crate) fn current_capabilities() -> devchievements_platform::Capabilities {
     use devchievements_platform::{Capabilities, CapabilityState};
-
-    let notification = match NOTIFICATION_STATE.load(Ordering::Relaxed) {
-        1 => CapabilityState::Native,
-        // Demonstrated not to work in this process: the chain must not use it.
-        2 => CapabilityState::Unverified,
-        // Not yet tried.
-        _ => CapabilityState::Unverified,
-    };
 
     Capabilities {
         // Demonstrated: the drain loop opens a real popup window on every unlock
         // (scripts/e2e/popup.mjs).
         desktop_popup: CapabilityState::Native,
-        system_notification: notification,
+        // Never used for delivery, so never demonstrated.
+        system_notification: CapabilityState::Unverified,
         // Demonstrated: the tray icon is built at startup and the process stays
         // alive, so this capability is observed rather than assumed.
         tray: CapabilityState::Native,
@@ -1415,8 +1375,7 @@ fn another_instance_is_running() -> bool {
     match handle {
         Ok(_) => {
             // Safety: only reads the calling thread's last-error value.
-            let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-            already
+            unsafe { GetLastError() == ERROR_ALREADY_EXISTS }
         }
         // If the guard cannot be created, starting is better than refusing to.
         Err(_) => false,
@@ -2626,6 +2585,9 @@ fn main() {
             match local_helper::ensure(&default_data_dir()) {
                 Ok(path) => println!("HELPER ready at {}", path.display()),
                 Err(e) => println!("HELPER unavailable: {e}"),
+            }
+            if let Err(e) = browser_link::register(&default_data_dir()) {
+                println!("BROWSER host not registered: {e}");
             }
             println!(
                 "SETUP COST autostart_ms={:.2} helper_ms={:.2}",

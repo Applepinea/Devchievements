@@ -30,9 +30,6 @@
 /// The identity Windows attributes our toasts to.
 pub const APP_USER_MODEL_ID: &str = "Devchievements.Companion";
 
-/// The display name shown to the user.
-pub const DISPLAY_NAME: &str = "Devchievements";
-
 /// Why a toast could not be prepared or shown.
 #[derive(Debug)]
 pub enum ToastError {
@@ -66,11 +63,6 @@ pub fn shortcut_path() -> Option<std::path::PathBuf> {
     path.push("Programs");
     path.push("Devchievements.lnk");
     Some(path)
-}
-
-/// Whether the registration shortcut is already present.
-pub fn is_registered() -> bool {
-    shortcut_path().is_some_and(|p| p.exists())
 }
 
 /// Whether Windows will accept our toasts, as observed without changing anything.

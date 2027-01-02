@@ -36,13 +36,6 @@ impl PrivacyMode {
     }
 
     /// The opposite mode, for a toggle.
-    pub fn toggled(self) -> Self {
-        match self {
-            PrivacyMode::Normal => PrivacyMode::Privacy,
-            PrivacyMode::Privacy => PrivacyMode::Normal,
-        }
-    }
-
     /// Stable name used in files and logs.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -685,9 +678,11 @@ mod tests {
     #[test]
     fn a_healthy_file_produces_no_warning() {
         let scratch = Scratch::new("healthy");
-        let mut original = Settings::default();
-        original.emails = vec!["me@example.com".to_string()];
-        original.volume = 55;
+        let original = Settings {
+            emails: vec!["me@example.com".to_string()],
+            volume: 55,
+            ..Settings::default()
+        };
         original.save(&scratch.file()).expect("save");
 
         let (settings, report) = Settings::load_with_report(&scratch.file());
@@ -701,8 +696,10 @@ mod tests {
     fn load_keeps_its_signature_and_still_reads_a_good_file() {
         // The 17 existing call sites take a Settings, not a tuple.
         let scratch = Scratch::new("signature");
-        let mut original = Settings::default();
-        original.emails = vec!["me@example.com".to_string()];
+        let original = Settings {
+            emails: vec!["me@example.com".to_string()],
+            ..Settings::default()
+        };
         original.save(&scratch.file()).expect("save");
 
         let settings: Settings = Settings::load(&scratch.file());
