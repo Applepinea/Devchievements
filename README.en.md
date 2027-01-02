@@ -24,6 +24,8 @@ To add another repository later, choose **Re-run setup** in Settings.
 - Ordinary commits only play a sound. A popup appears for a permanent achievement or a rank-up.
 - Empty commits and merge commits are not counted.
 - Uninstalling keeps your data in `%LOCALAPPDATA%\devchievements`. Delete that folder to remove it.
-- The browser extension is not in the installer yet; it has to be built from source.
+- The browser extension (Chrome, Edge) comes with the installer and is optional. Load it by hand: open
+  `chrome://extensions` or `edge://extensions`, turn on developer mode, choose **Load unpacked**, and
+  pick the extension folder that the app's **About** page opens.
 
 License: [GPL-3.0-or-later](LICENSE)

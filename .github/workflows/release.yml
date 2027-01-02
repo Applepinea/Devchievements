@@ -46,6 +46,7 @@ jobs:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       signing: ${{ steps.signing.outputs.enabled }}
+      published: ${{ steps.published.outputs.published }}
     steps:
       - uses: actions/checkout@v4
 
@@ -59,6 +60,26 @@ jobs:
             node scripts/check-version.mjs "$GITHUB_REF_NAME"
           else
             node scripts/check-version.mjs
+          fi
+
+      # Publishing a draft creates its tag, which starts this workflow again. Building
+      # twice would replace the installer under a release people already download, and
+      # its checksum would no longer match.
+      - name: See whether this version is already published
+        id: published
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          # A draft is not found by tag here, only a published release is.
+          if out=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>&1); then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::$TAG is already published: nothing to build"
+          elif grep -q "HTTP 404" <<< "$out"; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$out"
+            exit 1
           fi
 
       # Update signatures matter once the app has an update source. Without the key the
@@ -78,6 +99,7 @@ jobs:
   verify:
     name: Verify (fmt, clippy, test, build, extension)
     needs: version
+    if: needs.version.outputs.published != 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -231,4 +253,4 @@ jobs:
           cp apps/extension/.output/*-chrome.zip "out/devchievements-extension-$TAG.zip"
           cp apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe out/
           (cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
-          gh release upload "$TAG" out/devchievements-extension-*.zip out/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" out/devchievements-extension-*.zip out/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"

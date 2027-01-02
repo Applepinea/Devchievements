@@ -45,9 +45,8 @@ Devchievements 观察你本机的 Git 活动（以及浏览器扩展上报的 Gi
 
 ### 永久成就（解锁一次，永不撤销）
 
-内置目录当前有 **26 个**成就，全部按官方统计口径判定，**累计类是跨仓库合计**（Century 是「任何地方累计
-100 次」）。风格参考 GitHub 主页徽章的分档和游戏成就的隐藏彩蛋，但名称都是原创的，并且只用本应用真实记录的数据。
-标「隐藏」的在解锁前只显示「隐藏成就」。
+内置目录当前有 **26 个**成就，下面列出其中一部分。全部按官方统计口径判定，**累计类是跨仓库合计**（Century 是「任何地方累计
+100 次」）。风格参考 GitHub 主页徽章的分档，但名称都是原创的，并且只用本应用真实记录的数据。
 
 | 成就 | 条件 | 稀有度 |
 | --- | --- | --- |
@@ -57,18 +56,13 @@ Devchievements 观察你本机的 Git 活动（以及浏览器扩展上报的 Gi
 | Half a Thousand 五百壮举 | 累计 500 次 | Epic |
 | Thousand Commits 千次提交 | 累计 1000 次 | Legendary |
 | Legendary Day 传说之日 | 一天之内 20 次（固定 20，不受自定义等级阈值影响） | Epic |
-| Commit Marathon 提交马拉松（隐藏） | 一天之内 50 次 | Legendary |
 | Warming Up 热身完毕 | 连续 3 天活跃 | Common |
 | One Week 一周不断 | 连续 7 天 | Rare |
 | One Month 整月坚持 | 连续 30 天 | Epic |
 | Hundred Days of Code 百日代码 | 连续 100 天 | Legendary |
-| A Year of Code 代码之年（隐藏） | 连续 365 天 | Legendary |
 | Juggler 杂耍大师 | 在 3 个不同仓库提交 | Uncommon |
 | Fleet Captain 舰队司令 | 在 10 个不同仓库提交 | Rare |
-| Night Owl 夜猫子（隐藏） | 在 0:00–5:00 之间提交 | Uncommon |
-| Early Bird 早起的鸟儿（隐藏） | 在 5:00–7:00 之间提交 | Uncommon |
 | Weekend Warrior 周末战士 | 在周六或周日提交 | Common |
-| Fresh Start 新年新气象（隐藏） | 在 1 月 1 日提交 | Rare |
 | First Release 首次发布 | 发布第 1 个 Release | Uncommon |
 | Release Veteran 发布老手 | 累计 10 个 Release | Rare |
 | Merged 已合并 | 第 1 个 PR 被合并 | Uncommon |
