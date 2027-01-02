@@ -81,7 +81,13 @@ impl RepositoryIdentity {
     /// a wrong identity.
     pub fn from_remote_url(raw: &str) -> Option<Self> {
         let (host, path) = split_remote(raw)?;
-        let host = host.to_ascii_lowercase();
+        let host = match host.to_ascii_lowercase().as_str() {
+            // `file:///path`: a place on this machine, not a shared address.
+            "" => return None,
+            // GitHub's own alternative names for the same service.
+            "www.github.com" | "ssh.github.com" => "github.com".to_string(),
+            other => other.to_string(),
+        };
 
         // Strip a trailing .git and any trailing slashes.
         let path = path
@@ -126,6 +132,29 @@ impl RepositoryIdentity {
             canonical_id: format!("local:{seed}"),
             origin: IdentityOrigin::LocalUuid,
         })
+    }
+}
+
+/// A git directory reduced to what identifies it.
+///
+/// One repository has been recorded as `C:\\r\\.git` by the hook and `C:/r` by the
+/// import; both, and a linked worktree's own directory, give `c:/r`.
+pub fn local_key(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    let path = match path.find("/.git/worktrees/") {
+        Some(at) => &path[..at],
+        None => path.trim_end_matches('/'),
+    };
+    let path = path
+        .strip_suffix("/.git")
+        .unwrap_or(path)
+        .trim_end_matches('/');
+    // Windows ignores letter case.
+    if path.as_bytes().get(1) == Some(&b':') || path.starts_with("UNC/") {
+        path.to_lowercase()
+    } else {
+        path.to_string()
     }
 }
 
@@ -257,5 +286,26 @@ mod tests {
     #[test]
     fn zero_github_id_is_rejected() {
         assert!(RepositoryIdentity::from_github_id(0).is_err());
+    }
+
+    #[test]
+    fn one_folder_has_one_key_however_it_is_written() {
+        for path in [
+            "C:\\Repos\\Demo\\.git",
+            "c:/repos/demo",
+            "C:/Repos/Demo/",
+            "\\\\?\\C:\\Repos\\Demo\\.git",
+            "C:/Repos/Demo/.git/worktrees/feature",
+        ] {
+            assert_eq!(local_key(path), "c:/repos/demo", "{path}");
+        }
+        assert_eq!(local_key("/srv/Demo.git"), "/srv/Demo.git");
+        assert_eq!(local_key("/r/.git/modules/sub"), "/r/.git/modules/sub");
+    }
+
+    #[test]
+    fn a_folder_used_as_a_remote_is_not_a_shared_address() {
+        assert!(RepositoryIdentity::from_remote_url("file:///srv/r.git").is_none());
+        assert!(RepositoryIdentity::from_remote_url("/srv/r.git").is_none());
     }
 }

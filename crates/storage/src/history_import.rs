@@ -98,7 +98,7 @@ pub fn build_import_event(
         local_date,
         timezone: timezone.to_string(),
         date_policy: day_start_minutes,
-        payload: format!("{{\"author_email\":\"{}\"}}", commit.author_email),
+        payload: serde_json::json!({ "author_email": commit.author_email }).to_string(),
         schema_version: devchievements_events::SchemaVersion(1),
     })
 }

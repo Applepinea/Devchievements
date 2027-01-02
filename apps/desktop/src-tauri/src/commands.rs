@@ -562,8 +562,7 @@ pub async fn import_history(
     }
 
     let pool = pool().await?;
-    // Same id the hook-captured path uses, so both land on one repository.
-    let repository_id = format!("local:{}", repo_dir.to_string_lossy().replace('\\', "/"));
+    let repository_id = crate::import_repository_id(&pool, &repo_dir, &stored).await?;
 
     let clock = crate::FixedClock;
     let tz = devchievements_core::BundledTimezoneProvider::new();

@@ -26,6 +26,8 @@ pub mod observability;
 pub mod projections;
 pub mod read_models;
 pub mod refusals;
+pub mod repositories;
+pub mod rewrites;
 pub mod schema;
 pub mod streaks;
 pub mod user_rules;

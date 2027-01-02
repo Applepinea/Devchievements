@@ -28,12 +28,11 @@
 //! Every failure is a typed error. A reader that returns "no commit" when it cannot
 //! decode one would silently lose events, which the spec forbids outright.
 
-use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::gitread::inflate::zlib_inflate;
+use crate::gitread::inflate::{zlib_inflate, MAX_OBJECT_BYTES};
 
 /// Why a packfile could not be used.
 #[derive(Debug)]
@@ -127,38 +126,43 @@ pub struct PackedObject {
 #[derive(Debug)]
 pub struct PackFile {
     pack_path: PathBuf,
-    /// Sorted object ids and their offsets into the pack.
-    entries: HashMap<[u8; 20], u64>,
+    idx_path: PathBuf,
+    index: fs::File,
 }
 
 impl PackFile {
-    /// Open a `.pack` file and its sibling `.idx`.
+    /// Open a pack by its `.pack` path. Nothing is read until an object is wanted.
     pub fn open(pack_path: &Path) -> Result<Self, PackError> {
         let idx_path = pack_path.with_extension("idx");
-        let idx = fs::read(&idx_path).map_err(|e| PackError::Io {
+        let index = fs::File::open(&idx_path).map_err(|e| PackError::Io {
             path: idx_path.clone(),
             source: e,
         })?;
-
-        let entries = parse_index_v2(&idx)?;
-
         Ok(PackFile {
             pack_path: pack_path.to_path_buf(),
-            entries,
+            idx_path,
+            index,
+        })
+    }
+
+    fn offset_of(&self, oid: &[u8; 20]) -> Result<Option<u64>, PackError> {
+        find_in_index(&mut &self.index, oid).map_err(|e| PackError::Io {
+            path: self.idx_path.clone(),
+            source: e,
         })
     }
 
     /// Whether this pack contains an object.
     pub fn contains(&self, oid: &str) -> bool {
-        parse_oid(oid).is_some_and(|bytes| self.entries.contains_key(&bytes))
+        parse_oid(oid).is_some_and(|bytes| matches!(self.offset_of(&bytes), Ok(Some(_))))
     }
 
-    /// Read and fully resolve an object, following delta chains.
+    /// Read one object, resolving delta chains.
     pub fn read(&self, oid: &str) -> Result<PackedObject, PackError> {
-        let key = parse_oid(oid).ok_or_else(|| PackError::ObjectNotFound(oid.to_string()))?;
-        let offset = *self
-            .entries
-            .get(&key)
+        let offset = parse_oid(oid)
+            .map(|key| self.offset_of(&key))
+            .transpose()?
+            .flatten()
             .ok_or_else(|| PackError::ObjectNotFound(oid.to_string()))?;
         self.read_at(offset, 0)
     }
@@ -187,6 +191,9 @@ impl PackFile {
         let mut byte = first;
         while byte & 0x80 != 0 {
             byte = read_byte(&mut file, &self.pack_path)?;
+            if shift > 56 {
+                return Err(PackError::BadHeader("object size too long".into()));
+            }
             size |= u64::from(byte & 0x7f) << shift;
             shift += 7;
         }
@@ -198,6 +205,9 @@ impl PackFile {
                 let mut base_offset = u64::from(c & 0x7f);
                 while c & 0x80 != 0 {
                     c = read_byte(&mut file, &self.pack_path)?;
+                    if base_offset > offset {
+                        break;
+                    }
                     base_offset = ((base_offset + 1) << 7) | u64::from(c & 0x7f);
                 }
                 let base_position = offset.checked_sub(base_offset).ok_or_else(|| {
@@ -226,8 +236,8 @@ impl PackFile {
                 let delta = self.inflate_body(&mut file, size)?;
 
                 // The base may live in this pack (common after gc) or elsewhere.
-                let base = match self.entries.get(&base_oid) {
-                    Some(base_offset) => self.read_at(*base_offset, depth + 1)?,
+                let base = match self.offset_of(&base_oid)? {
+                    Some(base_offset) => self.read_at(base_offset, depth + 1)?,
                     None => {
                         return Err(PackError::BadDelta(format!(
                             "REF_DELTA base {} is not in this pack (thin packs are unsupported)",
@@ -254,14 +264,17 @@ impl PackFile {
 
     /// Inflate `size` bytes of zlib data starting at the file's current position.
     fn inflate_body(&self, file: &mut fs::File, size: u64) -> Result<Vec<u8>, PackError> {
-        // Read a generous chunk: zlib streams in packs are contiguous, and reading
-        // past the end is harmless because the decompressor stops at the stream end.
-        let mut buffer = vec![0u8; size as usize + 1024];
-        let read = file.read(&mut buffer).map_err(|e| PackError::Io {
-            path: self.pack_path.clone(),
-            source: e,
-        })?;
-        buffer.truncate(read);
+        if size > MAX_OBJECT_BYTES as u64 {
+            return Err(PackError::Inflate("object too large".into()));
+        }
+        // Deflate data that does not compress is slightly larger than the object.
+        let mut buffer = Vec::new();
+        file.take(size + size / 1000 + 1024)
+            .read_to_end(&mut buffer)
+            .map_err(|e| PackError::Io {
+                path: self.pack_path.clone(),
+                source: e,
+            })?;
         zlib_inflate(&buffer).map_err(PackError::Inflate)
     }
 }
@@ -275,71 +288,61 @@ fn read_byte(file: &mut fs::File, path: &Path) -> Result<u8, PackError> {
     Ok(b[0])
 }
 
-/// Parse a version-2 pack index.
+/// Find one object's offset in a version 2 index.
 ///
-/// Layout: magic \0xff\x74\x4f\x63, version, 256-entry fanout, then sorted object ids,
-/// CRCs, 4-byte offsets, 8-byte large offsets, and trailing checksums. We only need
-/// the ids and offsets.
-fn parse_index_v2(idx: &[u8]) -> Result<HashMap<[u8; 20], u64>, PackError> {
-    const MAGIC: [u8; 4] = [0xff, 0x74, 0x4f, 0x63];
+/// Only the few entries a binary search touches are read: this runs on every commit,
+/// and the index of a large repository is tens of megabytes.
+fn find_in_index<R: Read + Seek>(
+    idx: &mut R,
+    oid: &[u8; 20],
+) -> Result<Option<u64>, std::io::Error> {
+    let bad = |message: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    let mut read_at = |at: u64, out: &mut [u8]| -> Result<(), std::io::Error> {
+        idx.seek(SeekFrom::Start(at))?;
+        idx.read_exact(out)
+    };
 
-    if idx.len() < 8 + 256 * 4 {
-        return Err(PackError::BadHeader("index too short".into()));
+    let mut head = [0u8; 8 + 256 * 4];
+    read_at(0, &mut head)?;
+    if head[0..4] != [0xff, 0x74, 0x4f, 0x63] || read_u32_be(&head, 4) != 2 {
+        return Err(bad("pack index is not version 2"));
     }
-    if idx[0..4] != MAGIC {
-        return Err(PackError::UnsupportedIndexVersion(1));
-    }
-
-    let version = u32::from_be_bytes([idx[4], idx[5], idx[6], idx[7]]);
-    if version != 2 {
-        return Err(PackError::UnsupportedIndexVersion(version));
-    }
-
-    // The last fanout entry is the total object count.
-    let fanout_start = 8;
-    let count = read_u32_be(idx, fanout_start + 255 * 4) as usize;
-
-    let ids_start = fanout_start + 256 * 4;
-    let crcs_start = ids_start + count * 20;
-    let offsets_start = crcs_start + count * 4;
-    let large_start = offsets_start + count * 4;
-
-    if idx.len() < large_start {
-        return Err(PackError::BadHeader("index truncated".into()));
+    let fanout = |i: usize| u64::from(read_u32_be(&head, 8 + i * 4));
+    let first = usize::from(oid[0]);
+    let count = fanout(255);
+    let (mut low, mut high) = (
+        if first == 0 { 0 } else { fanout(first - 1) },
+        fanout(first),
+    );
+    if low > high || high > count {
+        return Err(bad("pack index fanout is not sorted"));
     }
 
-    let mut entries = HashMap::with_capacity(count);
-
-    for i in 0..count {
-        let mut oid = [0u8; 20];
-        oid.copy_from_slice(&idx[ids_start + i * 20..ids_start + i * 20 + 20]);
-
-        let raw = read_u32_be(idx, offsets_start + i * 4);
-        let offset = if raw & 0x8000_0000 != 0 {
-            // High bit set: the low 31 bits index into the 8-byte offset table.
-            let large_index = (raw & 0x7fff_ffff) as usize;
-            let at = large_start + large_index * 8;
-            if idx.len() < at + 8 {
-                return Err(PackError::BadHeader("large offset out of range".into()));
+    let ids = head.len() as u64;
+    let offsets = ids + count * 24;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let mut found = [0u8; 20];
+        read_at(ids + middle * 20, &mut found)?;
+        match found.cmp(oid) {
+            std::cmp::Ordering::Less => low = middle + 1,
+            std::cmp::Ordering::Greater => high = middle,
+            std::cmp::Ordering::Equal => {
+                let mut raw = [0u8; 4];
+                read_at(offsets + middle * 4, &mut raw)?;
+                let offset = u32::from_be_bytes(raw);
+                if offset & 0x8000_0000 == 0 {
+                    return Ok(Some(u64::from(offset)));
+                }
+                // Packs over 2 GB keep the offset in a second table.
+                let mut large = [0u8; 8];
+                let at = offsets + count * 4 + u64::from(offset & 0x7fff_ffff) * 8;
+                read_at(at, &mut large)?;
+                return Ok(Some(u64::from_be_bytes(large)));
             }
-            u64::from_be_bytes([
-                idx[at],
-                idx[at + 1],
-                idx[at + 2],
-                idx[at + 3],
-                idx[at + 4],
-                idx[at + 5],
-                idx[at + 6],
-                idx[at + 7],
-            ])
-        } else {
-            u64::from(raw)
-        };
-
-        entries.insert(oid, offset);
+        }
     }
-
-    Ok(entries)
+    Ok(None)
 }
 
 fn read_u32_be(data: &[u8], at: usize) -> u32 {
@@ -385,6 +388,9 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, PackError> {
     }
     let target_len = read_varint(delta, &mut pos)?;
 
+    if target_len > MAX_OBJECT_BYTES as u64 {
+        return Err(PackError::BadDelta("object too large".into()));
+    }
     let mut out = Vec::with_capacity(target_len as usize);
 
     while pos < delta.len() {
@@ -627,7 +633,6 @@ mod tests {
     fn a_v1_index_is_reported_as_unsupported() {
         // Real .idx v1 files start with a fanout table, not the magic bytes.
         let bogus = vec![0u8; 8 + 256 * 4];
-        let err = parse_index_v2(&bogus).unwrap_err();
-        assert!(matches!(err, PackError::UnsupportedIndexVersion(1)));
+        assert!(find_in_index(&mut std::io::Cursor::new(bogus), &[0; 20]).is_err());
     }
 }

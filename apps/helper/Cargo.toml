@@ -17,3 +17,11 @@ serde_json = "1"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+devchievements-companion-core = { path = "../../crates/companion-core" }
+devchievements-core = { path = "../../crates/core" }
+devchievements-events = { path = "../../crates/events" }
+devchievements-storage = { path = "../../crates/storage" }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-async-std", "sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -17,7 +17,7 @@
 | [0001](0001-wasm-strategy.md) | WASM 方案 | `Partially Accepted` | 编译与一致性通过；浏览器内加载未验证 |
 | [0002](0002-hook-helper-implementation.md) | Hook 实现方案 | `Accepted` | **直读 .git**：p95 13.4 ms，优于 gix(66) 与 git 子进程(38.7) |
 | [0003](0003-minimum-git-version.md) | 最低 Git 版本 | `Proposed` | **无结论**：只有 2.54.0 一个版本的数据 |
-| [0004](0004-rewrite-classification-window.md) | 分类等待窗口 | `Accepted`（数值 Provisional） | 300 ms 不够（实测 436–452 ms），改 **800 ms** |
+| [0004](0004-rewrite-classification-window.md) | 分类等待窗口 | 被 [0030](0030-counting-rewritten-commits.md) 取代 | 300 ms 不够（实测 436–452 ms），改 **800 ms** |
 | [0005](0005-timezone-strategy.md) | 时区策略 | `Accepted`（选型） | 内置 TZDB + `jiff`；`local_date` 入库即冻结 |
 
 ## 其余 ADR
@@ -42,6 +42,8 @@
 | [0027](0027-time-zone-day-boundary-and-preferences.md) | 时区默认值、日界线、每日等级阈值与新鲜度分档成为用户设置 | `Accepted` |
 | 0028 | 应用内更新的更新源（仅手动检查） | 见 STATUS |
 | [0029](0029-hook-installation.md) | Hook 安装到 Git 实际使用的目录，且从不写穿已有文件 | `Accepted` |
+| [0030](0030-counting-rewritten-commits.md) | amend 与 rebase 的各个版本算同一个提交 | `Accepted` |
+| [0031](0031-repository-identity.md) | 一个仓库只有一个编号 | `Accepted` |
 | 0006 | 数据模型与投影设计 | 目标 Phase 1 |
 
 | 0008 | Outbox 与通知所有权状态机 | 目标 Phase 1 |

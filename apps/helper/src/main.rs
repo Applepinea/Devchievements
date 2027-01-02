@@ -53,8 +53,7 @@ fn run() -> Option<()> {
     match first.as_deref() {
         Some("hook") => {
             let hook_name = args.next()?;
-            let hook_args: Vec<String> = args.collect();
-            handle_hook(&hook_name, &hook_args)
+            handle_hook(&hook_name)
         }
         Some("identity") => {
             // Used by onboarding to show what Git already knows.
@@ -81,14 +80,12 @@ fn run() -> Option<()> {
                 .filter(|stem| stem.starts_with("post-"));
 
             let hook_name = inferred?;
-            let mut hook_args: Vec<String> = first.into_iter().collect();
-            hook_args.extend(args);
-            handle_hook(&hook_name, &hook_args)
+            handle_hook(&hook_name)
         }
     }
 }
 
-fn handle_hook(hook_name: &str, hook_args: &[String]) -> Option<()> {
+fn handle_hook(hook_name: &str) -> Option<()> {
     let spool_dir = spool_dir()?;
     let cwd = std::env::current_dir().ok()?;
 
@@ -97,23 +94,34 @@ fn handle_hook(hook_name: &str, hook_args: &[String]) -> Option<()> {
     let repo = Repository::discover(&cwd).ok()?;
     let facts = repo.head_commit().ok()?;
 
+    // Only trusted when it describes this very commit: the reflog can be turned off.
+    let head_move = repo.last_head_move().filter(|m| m.new == facts.sha);
+    let rewrites = if hook_name == "post-rewrite" {
+        read_rewrites()
+    } else {
+        Vec::new()
+    };
+
     let event_id = format!("{}:{}:{}", hook_name, facts.sha, now_millis());
     let payload = serde_json::json!({
         "event_id": event_id,
         "hook": hook_name,
-        "hook_args": hook_args,
-        "repo_git_dir": repo.git_dir.to_string_lossy(),
+        "repo_git_dir": repo.location(),
         // The remote, when there is one, is what decides repository identity:
         // the same repository lives at different paths on different machines
         // (spec 6.1). Recorded here so the Companion does not have to guess.
-        "repo_remote_url": devchievements_git_hooks::gitread::config_read::remote_url(&cwd),
+        "repo_remote_url": repo.remote_url(),
         "commit_sha": facts.sha,
         "parents": facts.parents,
-        "author_name": facts.author_name,
         "author_email": facts.author_email,
-        "committer_email": facts.committer_email,
-        "subject": facts.subject,
         "occurred_ms": facts.committer_seconds * 1000,
+        "authored_ms": facts.author_seconds * 1000,
+        // What Git just did, as facts: the companion decides what counts (spec 9.6).
+        "empty": repo.is_empty(&facts),
+        "rebasing": repo.is_rebasing(),
+        "action": head_move.as_ref().map(|m| &m.action),
+        "previous_sha": head_move.as_ref().map(|m| &m.old),
+        "rewrites": rewrites,
     })
     .to_string();
 
@@ -127,6 +135,22 @@ fn handle_hook(hook_name: &str, hook_args: &[String]) -> Option<()> {
             Some(())
         }
     }
+}
+
+/// The old and new ids Git passes to `post-rewrite` on standard input.
+fn read_rewrites() -> Vec<(String, String)> {
+    use std::io::{IsTerminal, Read};
+    /// About fifty thousand commits; a larger rebase is cut short, not refused.
+    const LIMIT: u64 = 4 * 1024 * 1024;
+
+    let input = std::io::stdin();
+    // Started by hand there is no input, and waiting for it would look like a hang.
+    if input.is_terminal() {
+        return Vec::new();
+    }
+    let mut text = Vec::new();
+    let _ = input.take(LIMIT).read_to_end(&mut text);
+    devchievements_git_hooks::gitread::reflog::parse_rewrites(&String::from_utf8_lossy(&text))
 }
 
 /// Attempt live delivery over IPC (spec 10.1: IPC first, Spool on failure).

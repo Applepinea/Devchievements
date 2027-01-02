@@ -680,6 +680,25 @@ pub(crate) fn is_packaged() -> bool {
         .unwrap_or(false)
 }
 
+/// The id history of this repository is imported under: the same one its hook uses.
+pub(crate) async fn import_repository_id(
+    pool: &sqlx::SqlitePool,
+    folder: &std::path::Path,
+    stored: &settings::Settings,
+) -> Result<String, String> {
+    let repository = devchievements_git_hooks::gitread::Repository::discover(folder)
+        .map_err(|e| e.to_string())?;
+    devchievements_storage::repositories::resolve(
+        pool,
+        repository.remote_url().as_deref(),
+        &repository.location(),
+        now_millis(),
+        &stored.rank_table(),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
 fn default_data_dir() -> std::path::PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -1711,10 +1730,6 @@ fn main() {
             std::process::exit(3);
         }
 
-        // The companion identifies hook-captured repositories the same way, so the
-        // two paths land on one repository row.
-        let repository_id = format!("local:{}", repo_dir.to_string_lossy().replace('\\', "/"));
-
         let result = async_std::task::block_on(async {
             let pool = devchievements_storage::open(&data_dir.join("companion.db"))
                 .await
@@ -1723,6 +1738,7 @@ fn main() {
                 .await
                 .map_err(|e| e.to_string())?;
 
+            let repository_id = import_repository_id(&pool, &repo_dir, &stored).await?;
             let clock = FixedClock;
             let tz = devchievements_core::BundledTimezoneProvider::new();
             let mut ids = PlainIds::default();

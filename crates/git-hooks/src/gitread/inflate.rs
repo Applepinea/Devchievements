@@ -159,6 +159,17 @@ const DIST_EXTRA: [u8; 30] = [
     13,
 ];
 
+fn push(out: &mut Vec<u8>, byte: u8) -> Result<(), String> {
+    if out.len() >= MAX_OBJECT_BYTES {
+        return Err("object too large".into());
+    }
+    out.push(byte);
+    Ok(())
+}
+
+/// More than any commit needs; a damaged or hostile object must not fill the memory.
+pub(crate) const MAX_OBJECT_BYTES: usize = 32 * 1024 * 1024;
+
 fn inflate_deflate(data: &[u8], pos: usize) -> Result<Vec<u8>, String> {
     let mut br = BitReader::new(data, pos);
     let mut out: Vec<u8> = Vec::new();
@@ -172,7 +183,7 @@ fn inflate_deflate(data: &[u8], pos: usize) -> Result<Vec<u8>, String> {
                 let len = br.bits(16)? as usize;
                 let _nlen = br.bits(16)?;
                 for _ in 0..len {
-                    out.push(br.bits(8)? as u8);
+                    push(&mut out, br.bits(8)? as u8)?;
                 }
             }
             1 => {
@@ -201,7 +212,7 @@ fn inflate_block(
     loop {
         let sym = lit.decode(br)?;
         if sym < 256 {
-            out.push(sym as u8);
+            push(out, sym as u8)?;
         } else if sym == 256 {
             return Ok(());
         } else {
@@ -221,7 +232,7 @@ fn inflate_block(
             let start = out.len() - distance;
             for i in 0..len {
                 let b = out[start + i];
-                out.push(b);
+                push(out, b)?;
             }
         }
     }

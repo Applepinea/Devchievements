@@ -19,13 +19,14 @@
 /// `repository_projection`, to 3 for `browser_reports_rejected`, and to 4 for
 /// `daily_global_projection` + `schema_meta.global_commit_total`, to 5 for
 /// per-event repeatable achievement triggers, and to 6 when the per-repository day
-/// rows were repaired and the longest streak started being stored (T2, ADR-0023).
+/// rows were repaired and the longest streak started being stored (T2, ADR-0023), and
+/// to 7 when rewritten commits started being tracked (ADR-0030).
 ///
 /// Version 1-4 databases are upgraded in place by `ingest::migrate`: new columns come
 /// from [`COLUMN_UPGRADES`], new tables from [`SCHEMA_SQL`] (`CREATE TABLE IF NOT
 /// EXISTS`), and the new global projection is backfilled from the per-repository rows
 /// that are already correct. Nothing is dropped, so no event and no unlock is lost.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// Columns added after version 1, as `(table, column, SQL type)`.
 ///
@@ -102,6 +103,18 @@ CREATE INDEX IF NOT EXISTS idx_events_repo_date
 
 CREATE INDEX IF NOT EXISTS idx_events_occurred
     ON events (occurred_at);
+
+-- Which commit an amend or a rebase replaced by which (spec 9.6).
+CREATE TABLE IF NOT EXISTS commit_rewrites (
+    canonical_repository_id TEXT NOT NULL,
+    old_sha                 TEXT NOT NULL,
+    new_sha                 TEXT NOT NULL,
+    observed_at             INTEGER NOT NULL,
+    PRIMARY KEY (canonical_repository_id, old_sha, new_sha)
+);
+
+CREATE INDEX IF NOT EXISTS idx_commit_rewrites_new
+    ON commit_rewrites (canonical_repository_id, new_sha);
 
 -- ------------------------------------------------------------- projections
 -- One row per (repository, local_date). Everything the Engine reads for a commit.

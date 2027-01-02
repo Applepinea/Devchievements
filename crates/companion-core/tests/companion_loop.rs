@@ -106,7 +106,7 @@ async fn draining_the_spool_ingests_and_queues_notifications() {
 
     let (commits, events) = fx
         .companion()
-        .statistics("local:C:/repos/demo/.git")
+        .statistics("local:c:/repos/demo")
         .await
         .expect("stats");
     assert_eq!(commits, 1);
@@ -136,7 +136,7 @@ async fn draining_twice_does_not_double_count() {
 
     let (commits, _) = fx
         .companion()
-        .statistics("local:C:/repos/demo/.git")
+        .statistics("local:c:/repos/demo")
         .await
         .expect("stats");
     assert_eq!(commits, 1);
@@ -166,7 +166,7 @@ async fn a_record_replayed_before_consumption_is_a_duplicate() {
 
     let (commits, _) = fx
         .companion()
-        .statistics("local:C:/repos/demo/.git")
+        .statistics("local:c:/repos/demo")
         .await
         .expect("stats");
     assert_eq!(commits, 1, "no double counting");
@@ -210,7 +210,7 @@ async fn commits_arriving_during_a_drain_are_not_lost() {
 
     assert_eq!(ingested, COMMITS, "every commit must be counted");
     let (commits, _) = companion
-        .statistics("local:C:/repos/demo/.git")
+        .statistics("local:c:/repos/demo")
         .await
         .expect("stats");
     assert_eq!(commits as usize, COMMITS);
@@ -311,18 +311,19 @@ async fn an_unconfigured_identity_is_refused() {
 }
 
 #[tokio::test]
-async fn a_merge_record_is_recorded_but_not_counted() {
+async fn a_merge_is_neither_counted_nor_stored() {
     let fx = Fixture::new("merge").await;
     push_record(&fx.spool, "evt-1", &"e".repeat(40), now_ms(), 2);
-    fx.companion().drain_once(&identity()).await.expect("drain");
+    let report = fx.companion().drain_once(&identity()).await.expect("drain");
+    assert_eq!((report.not_counted, report.files_consumed), (1, 1));
 
     let (commits, events) = fx
         .companion()
-        .statistics("local:C:/repos/demo/.git")
+        .statistics("local:c:/repos/demo")
         .await
         .expect("stats");
-    assert_eq!(events, 1, "the event is recorded");
-    assert_eq!(commits, 0, "but merges do not count as commits (spec 8.1)");
+    // A stored commit would be counted by the next rebuild of the totals (spec 8.1).
+    assert_eq!((commits, events), (0, 0));
 
     fx.cleanup();
 }
@@ -415,7 +416,7 @@ async fn statistics_survive_a_companion_restart() {
 
     let before = fx
         .companion()
-        .statistics("local:C:/repos/demo/.git")
+        .statistics("local:c:/repos/demo")
         .await
         .expect("stats");
 
@@ -429,7 +430,7 @@ async fn statistics_survive_a_companion_restart() {
     )
     .with_clock(now_ms);
     let after = companion
-        .statistics("local:C:/repos/demo/.git")
+        .statistics("local:c:/repos/demo")
         .await
         .expect("stats");
     assert_eq!(before, after);
@@ -466,7 +467,7 @@ async fn an_old_record_still_counts_but_is_quiet() {
 
     let (commits, _) = fx
         .companion()
-        .statistics("local:C:/repos/demo/.git")
+        .statistics("local:c:/repos/demo")
         .await
         .expect("stats");
     assert_eq!(commits, 1, "statistics update even for stale events");
@@ -944,7 +945,7 @@ async fn the_freshness_bands_decide_what_the_user_sees() {
 
         let (commits, _) = fx
             .companion()
-            .statistics("local:C:/repos/demo/.git")
+            .statistics("local:c:/repos/demo")
             .await
             .expect("stats");
         assert_eq!(
@@ -1062,7 +1063,7 @@ async fn a_digested_commit_with_no_permanent_reward_stays_completely_silent() {
 
     let (commits, _) = fx
         .companion()
-        .statistics("local:C:/repos/demo/.git")
+        .statistics("local:c:/repos/demo")
         .await
         .expect("stats");
     assert_eq!(commits, 3, "the stale commit still counts");

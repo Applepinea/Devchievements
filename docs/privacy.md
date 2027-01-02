@@ -63,8 +63,12 @@ this application.
 
 Devchievements works by installing a small hook into the folder Git runs hooks from, in
 the repositories you choose. If that folder is shared with other people or other
-repositories, it asks first. Hooks you already have are kept and keep running. The hook runs after each commit and hands a short record to
-a helper program bundled with Devchievements. The hook is clearly marked, it never
+repositories, it asks first. Hooks you already have are kept and keep running. The hook
+runs after each commit, amend, rebase and merge, and hands over to a helper program
+bundled with Devchievements. The helper writes down the commit id and its parents, the
+author's email address, the date, the kind of Git operation, the repository's folder and
+its remote address. A user name, password or token in that address is removed first. The
+commit message and the changed files are not recorded. The hook is clearly marked, it never
 blocks or alters a commit, and you can remove it on the Repositories page. The folders
 you installed it in are listed in `settings.json`.
 

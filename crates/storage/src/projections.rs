@@ -15,7 +15,7 @@
 
 use crate::{StorageError, StorageResult};
 use devchievements_core::StateChange;
-use devchievements_daily_rank::DailyRank;
+use devchievements_daily_rank::{DailyRank, DailyRankThresholds};
 use devchievements_events::Event;
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 
@@ -381,17 +381,31 @@ pub async fn record_daily_milestone(
 /// needs when the user asks to recompute history after a timezone change.
 ///
 /// Returns the number of events replayed.
-pub async fn rebuild_from_events(pool: &SqlitePool, now_ms: i64) -> StorageResult<i64> {
+pub async fn rebuild_from_events(
+    pool: &SqlitePool,
+    now_ms: i64,
+    thresholds: &DailyRankThresholds,
+) -> StorageResult<i64> {
     let mut tx = pool.begin().await?;
+    let replayed = rebuild_within(&mut tx, now_ms, thresholds).await?;
+    tx.commit().await?;
+    Ok(replayed)
+}
 
+/// [`rebuild_from_events`] as part of a larger change.
+pub(crate) async fn rebuild_within(
+    tx: &mut Transaction<'_, Sqlite>,
+    now_ms: i64,
+    thresholds: &DailyRankThresholds,
+) -> StorageResult<i64> {
     sqlx::query("DELETE FROM daily_projection")
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     sqlx::query("DELETE FROM daily_global_projection")
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     sqlx::query("DELETE FROM repository_projection")
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
     // Every repository that produced any event keeps a row, including one known only
@@ -405,7 +419,7 @@ pub async fn rebuild_from_events(pool: &SqlitePool, now_ms: i64) -> StorageResul
          GROUP BY canonical_repository_id",
     )
     .bind(now_ms)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     // Ordered by occurrence so per-day counts accumulate the same way they would
@@ -416,7 +430,7 @@ pub async fn rebuild_from_events(pool: &SqlitePool, now_ms: i64) -> StorageResul
          WHERE event_type = 'CommitCreated'
          ORDER BY occurred_at ASC, event_id ASC",
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
 
     let mut replayed = 0i64;
@@ -447,7 +461,7 @@ pub async fn rebuild_from_events(pool: &SqlitePool, now_ms: i64) -> StorageResul
         .bind(total)
         .bind(now_ms)
         .bind(repo)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
 
@@ -466,14 +480,17 @@ pub async fn rebuild_from_events(pool: &SqlitePool, now_ms: i64) -> StorageResul
                 WHERE e.event_type = ?
                   AND e.canonical_repository_id = repository_projection.canonical_repository_id)"
         );
-        sqlx::query(&sql).bind(event_type).execute(&mut *tx).await?;
+        sqlx::query(&sql)
+            .bind(event_type)
+            .execute(&mut **tx)
+            .await?;
     }
 
     // Events that only feed a browser counter still count as replayed, so the
     // caller's number keeps meaning "events read", not "commits read".
     let browser_only: Option<(i64,)> =
         sqlx::query_as("SELECT COUNT(*) FROM events WHERE event_type <> 'CommitCreated'")
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
     replayed += browser_only.map(|(n,)| n).unwrap_or(0);
 
@@ -483,8 +500,7 @@ pub async fn rebuild_from_events(pool: &SqlitePool, now_ms: i64) -> StorageResul
         std::collections::BTreeMap::new();
 
     for ((repo, date), (count, tz, policy)) in &day_counts {
-        let rank =
-            devchievements_daily_rank::DailyRankThresholds::official().rank_for(*count as u32);
+        let rank = thresholds.rank_for(*count as u32);
         sqlx::query(
             "INSERT INTO daily_projection
                 (canonical_repository_id, local_date, commit_count, daily_rank,
@@ -498,7 +514,7 @@ pub async fn rebuild_from_events(pool: &SqlitePool, now_ms: i64) -> StorageResul
         .bind(tz)
         .bind(policy)
         .bind(now_ms)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         let global = global_days
@@ -508,8 +524,7 @@ pub async fn rebuild_from_events(pool: &SqlitePool, now_ms: i64) -> StorageResul
     }
 
     for (date, (count, tz, policy)) in &global_days {
-        let rank =
-            devchievements_daily_rank::DailyRankThresholds::official().rank_for(*count as u32);
+        let rank = thresholds.rank_for(*count as u32);
         sqlx::query(
             "INSERT INTO daily_global_projection
                 (local_date, commit_count, daily_rank, timezone, date_policy, updated_at)
@@ -521,14 +536,13 @@ pub async fn rebuild_from_events(pool: &SqlitePool, now_ms: i64) -> StorageResul
         .bind(tz)
         .bind(policy)
         .bind(now_ms)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
 
     // Derived from the global days just written, so a rebuild and live ingestion agree.
-    crate::streaks::recompute_longest_streak(&mut tx).await?;
+    crate::streaks::recompute_longest_streak(tx).await?;
 
-    tx.commit().await?;
     Ok(replayed)
 }
 

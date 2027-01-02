@@ -411,15 +411,9 @@ async fn ingest_commit_inner(
     // history for a repository that was already watched would double count every
     // commit the user made since installing.
     if let Some(sha) = event.commit_sha.as_deref() {
-        let same_commit: Option<(String,)> = sqlx::query_as(
-            "SELECT event_id FROM events
-             WHERE canonical_repository_id = ? AND commit_sha = ?",
-        )
-        .bind(event.canonical_repository_id.0.as_str())
-        .bind(sha)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if same_commit.is_some() {
+        if crate::rewrites::is_recorded(&mut tx, event.canonical_repository_id.as_str(), sha)
+            .await?
+        {
             tx.rollback().await?;
             return Ok(IngestOutcome::Duplicate);
         }

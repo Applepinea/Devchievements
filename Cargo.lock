@@ -546,8 +546,14 @@ dependencies = [
 name = "devchievements-helper"
 version = "1.0.0"
 dependencies = [
+ "devchievements-companion-core",
+ "devchievements-core",
+ "devchievements-events",
  "devchievements-git-hooks",
+ "devchievements-storage",
  "serde_json",
+ "sqlx",
+ "tokio",
 ]
 
 [[package]]

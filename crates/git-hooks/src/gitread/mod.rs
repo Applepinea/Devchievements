@@ -15,6 +15,8 @@
 pub mod config_read;
 pub(crate) mod inflate;
 pub mod pack;
+mod place;
+pub mod reflog;
 
 use std::fmt;
 use std::fs;
@@ -107,6 +109,12 @@ impl CommitFacts {
         self.parents.len() >= 2
     }
 }
+
+/// The tree without any file, in SHA-1 and SHA-256 repositories.
+pub const EMPTY_TREES: [&str; 2] = [
+    "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+];
 
 /// An opened repository.
 #[derive(Debug, Clone)]
@@ -206,10 +214,8 @@ impl Repository {
     /// `git gc` every object is packed and the fallback is what keeps working; that
     /// fallback is the whole point of ADR-0013.
     pub fn read_commit(&self, oid: &str) -> Result<CommitFacts, GitReadError> {
-        if oid.len() < 3 {
-            return Err(GitReadError::Malformed(format!(
-                "object id too short: {oid}"
-            )));
+        if !is_oid(oid) {
+            return Err(GitReadError::Malformed(format!("not an object id: {oid}")));
         }
         let (dir_part, file_part) = oid.split_at(2);
         let obj_path = self
@@ -265,6 +271,19 @@ impl Repository {
         Ok(None)
     }
 
+    /// Whether a commit changes no file (spec 8.1).
+    ///
+    /// A parent that cannot be read, as at the edge of a shallow clone, answers no:
+    /// leaving out a real commit is worse than counting an empty one.
+    pub fn is_empty(&self, commit: &CommitFacts) -> bool {
+        match commit.parents.first() {
+            None => EMPTY_TREES.contains(&commit.tree.as_str()),
+            Some(parent) => self
+                .read_commit(parent)
+                .is_ok_and(|parent| parent.tree == commit.tree),
+        }
+    }
+
     /// Read HEAD's commit facts.
     pub fn head_commit(&self) -> Result<CommitFacts, GitReadError> {
         let oid = self.head_oid()?;
@@ -274,6 +293,11 @@ impl Repository {
         facts.sha = oid;
         Ok(facts)
     }
+}
+
+/// Whether this is a full SHA-1 or SHA-256 object id.
+fn is_oid(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Read \`commondir\` if present (worktrees); otherwise the git dir itself.
@@ -291,22 +315,18 @@ fn common_dir_of(git_dir: &Path) -> PathBuf {
 
 /// Parse a decompressed commit object: header lines, blank line, message.
 pub fn parse_commit_object(bytes: &[u8]) -> Result<CommitFacts, GitReadError> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| GitReadError::Malformed("commit object is not valid UTF-8".into()))?;
-
     // Two shapes arrive here: a loose object, which carries "commit <size>\0" in
     // front of the payload, and a packed object, which is the bare payload. Requiring
     // the header rejected every packed commit, which is why the pack path looked
     // healthy until a CI runner happened to pack the object first.
-    let body = match text.find('\0') {
-        Some(i) => {
-            if !text.starts_with("commit ") {
-                return Err(GitReadError::Malformed("object is not a commit".into()));
-            }
-            &text[i + 1..]
-        }
-        None => text,
+    let body = match bytes.iter().position(|b| *b == 0) {
+        Some(end) if bytes.starts_with(b"commit ") => &bytes[end + 1..],
+        Some(_) => return Err(GitReadError::Malformed("object is not a commit".into())),
+        None => bytes,
     };
+    // Names and messages may be in any encoding (GBK, Latin-1). The ids, addresses and
+    // dates that matter here are ASCII in all of them.
+    let body = String::from_utf8_lossy(body);
 
     // A commit always begins with its tree line; anything else is not one.
     if !body.starts_with("tree ") {
@@ -383,11 +403,10 @@ fn parse_ident(s: &str) -> (String, String, i64, i32) {
 
 /// Parse a git UTC offset like \`+0800\` or \`-0130\` into minutes.
 fn parse_offset(s: &str) -> i32 {
-    let bytes = s.as_bytes();
-    if bytes.len() != 5 {
+    if s.len() != 5 || !s.is_ascii() {
         return 0;
     }
-    let sign = if bytes[0] == b'-' { -1 } else { 1 };
+    let sign = if s.starts_with('-') { -1 } else { 1 };
     let hours: i32 = s[1..3].parse().unwrap_or(0);
     let minutes: i32 = s[3..5].parse().unwrap_or(0);
     sign * (hours * 60 + minutes)
@@ -449,5 +468,17 @@ committer A <a@b.c> 1 +0000\n\n\
 feat: x\n";
         let c = parse_commit_object(one.as_bytes()).expect("must parse");
         assert!(!c.is_merge());
+    }
+
+    #[test]
+    fn a_commit_in_another_encoding_still_parses() {
+        let mut raw = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor ".to_vec();
+        raw.extend(b"\xd5\xc5\xc8\xfd <z@example.com> 1700000000 +0800\n");
+        raw.extend(b"committer \xd5\xc5\xc8\xfd <z@example.com> 1700000000 \xc4\xe3+1\n");
+        raw.extend(b"encoding GBK\n\n\xb2\xe2\xca\xd4\n");
+        let commit = parse_commit_object(&raw).expect("parses");
+        assert_eq!(commit.author_email, "z@example.com");
+        assert_eq!(commit.author_seconds, 1_700_000_000);
+        assert_eq!(commit.committer_offset_minutes, 0);
     }
 }

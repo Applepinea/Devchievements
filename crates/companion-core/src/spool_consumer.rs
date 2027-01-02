@@ -144,6 +144,8 @@ pub struct DrainReport {
     pub ingested: usize,
     /// Records rejected as duplicates.
     pub duplicates: usize,
+    /// Merges, empty commits and rebase steps, which are no new commits (spec 8.1).
+    pub not_counted: usize,
     /// Records refused by the identity gate.
     pub refused: usize,
     /// Records that failed validation or storage.
@@ -268,6 +270,7 @@ impl Companion {
                         report.queued_notifications += notifications;
                     }
                     Ok(IngestResult::Duplicate) => report.duplicates += 1,
+                    Ok(IngestResult::NotCounted) => report.not_counted += 1,
                     Ok(IngestResult::Refused) => report.refused += 1,
                     Err(error) => {
                         report.failed += 1;
@@ -321,7 +324,41 @@ impl Companion {
         // Two record kinds arrive here: hook captures (the original path) and reports
         // forwarded by the browser extension through the Native Messaging host.
         // Both become events; neither is trusted beyond what its rule set accepts.
-        let Some(event) = self.event_from_record_payload(&payload) else {
+        let event = if payload.get("kind").and_then(|k| k.as_str()) == Some("browser_github") {
+            self.event_from_browser_payload(&payload)
+        } else {
+            let record = HookRecord::parse(&payload)
+                .ok_or_else(|| RecordError::Unusable("incomplete hook record".to_string()))?;
+            let thresholds = self.rank_thresholds();
+            let repository_id = devchievements_storage::repositories::resolve(
+                &self.pool,
+                record.remote_url,
+                record.git_dir,
+                (self.clock)(),
+                &thresholds,
+            )
+            .await
+            .map_err(|e| RecordError::Storage(e.to_string()))?;
+            if !record.rewrites.is_empty() {
+                let corrected = devchievements_storage::rewrites::record(
+                    &self.pool,
+                    &repository_id,
+                    &record.rewrites,
+                    (self.clock)(),
+                    &thresholds,
+                )
+                .await
+                .map_err(|e| RecordError::Storage(e.to_string()))?;
+                if corrected > 0 {
+                    println!("REWRITE corrected {corrected} commit(s) counted twice");
+                }
+            }
+            let Some(occurred_ms) = record.counts_at else {
+                return Ok(IngestResult::NotCounted);
+            };
+            self.commit_event(&record, repository_id, occurred_ms)
+        };
+        let Some(event) = event else {
             return Err(RecordError::Unusable(
                 "payload did not describe a supported event".to_string(),
             ));
@@ -340,14 +377,8 @@ impl Companion {
         // Non-commit events are recorded with facts that explicitly do not count, so
         // the Engine leaves the statistics alone and the event is still stored.
         let facts = if event.event_type == EventType::CommitCreated {
-            ingest::commit_facts(
-                payload
-                    .get("parents")
-                    .and_then(|p| p.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(1),
-                false,
-            )
+            // Merges and empty commits do not get this far.
+            ingest::commit_facts(1, false)
         } else {
             devchievements_core::CommitFacts {
                 counts_as_commit: false,
@@ -460,102 +491,69 @@ impl Companion {
         .await;
     }
 
-    /// Build an event from what the Hook Helper wrote.
-    /// Turn either record kind into an event.
-    ///
-    /// The kind is explicit in the payload rather than inferred from which fields are
-    /// present: guessing would let a malformed hook record be read as a browser report.
-    fn event_from_record_payload(&self, payload: &serde_json::Value) -> Option<Event> {
-        match payload.get("kind").and_then(|k| k.as_str()) {
-            Some("browser_github") => {
-                let report = devchievements_git_hooks::browser_event::parse(payload)?;
-                let clock = InjectedClock(self.clock);
-                let tz = BundledTimezoneProvider::new();
-                let mut ids = UuidishIds::new();
-                let cfg = StaticConfig { thresholds: None };
-                let ctx = InjectedContext {
-                    clock: &clock,
-                    timezone: &tz,
-                    ids: &mut ids,
-                    config: &cfg,
-                };
-                let mut event = devchievements_git_hooks::browser_event::to_event(&report, &ctx)?;
-                // Spec 12: every event's `local_date` uses the user's zone and day
-                // boundary. The report itself carries only an instant, and dating it
-                // in UTC put an evening merge in Taipei on the previous day -- which a
-                // date-ranged user rule would then count in the wrong month.
-                let boundary =
-                    devchievements_core::DayBoundary::from_minutes(self.config.day_start_minutes)
-                        .ok()?;
-                if let Some(date) = devchievements_core::local_date_at(
-                    event.occurred_at,
-                    &self.config.timezone,
-                    boundary,
-                ) {
-                    event.local_date = LocalDate::new(date)?;
-                    event.timezone = self.config.timezone.clone();
-                    event.date_policy = self.config.day_start_minutes;
-                }
-                Some(event)
-            }
-            // Everything else keeps the original hook shape, including records written
-            // before this field existed (they have no kind at all).
-            _ => self.event_from_hook_payload(payload),
+    /// Build an event from a browser report.
+    fn event_from_browser_payload(&self, payload: &serde_json::Value) -> Option<Event> {
+        let report = devchievements_git_hooks::browser_event::parse(payload)?;
+        let clock = InjectedClock(self.clock);
+        let tz = BundledTimezoneProvider::new();
+        let mut ids = UuidishIds::new();
+        let cfg = StaticConfig { thresholds: None };
+        let ctx = InjectedContext {
+            clock: &clock,
+            timezone: &tz,
+            ids: &mut ids,
+            config: &cfg,
+        };
+        let mut event = devchievements_git_hooks::browser_event::to_event(&report, &ctx)?;
+        // Spec 12: every event's `local_date` uses the user's zone and day
+        // boundary. The report itself carries only an instant, and dating it
+        // in UTC put an evening merge in Taipei on the previous day -- which a
+        // date-ranged user rule would then count in the wrong month.
+        let boundary =
+            devchievements_core::DayBoundary::from_minutes(self.config.day_start_minutes).ok()?;
+        if let Some(date) =
+            devchievements_core::local_date_at(event.occurred_at, &self.config.timezone, boundary)
+        {
+            event.local_date = LocalDate::new(date)?;
+            event.timezone = self.config.timezone.clone();
+            event.date_policy = self.config.day_start_minutes;
         }
+        Some(event)
     }
 
-    fn event_from_hook_payload(&self, payload: &serde_json::Value) -> Option<Event> {
-        let event_id = payload.get("event_id")?.as_str()?;
-        let commit_sha = payload.get("commit_sha")?.as_str()?;
-        let occurred_ms = payload.get("occurred_ms")?.as_i64()?;
-        let git_dir = payload.get("repo_git_dir")?.as_str()?;
-        let author_email = payload
-            .get("author_email")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let hook = payload.get("hook")?.as_str()?;
+    fn rank_thresholds(&self) -> devchievements_core::daily_rank::DailyRankThresholds {
+        self.config
+            .daily_rank_thresholds
+            .clone()
+            .unwrap_or_else(devchievements_core::daily_rank::DailyRankThresholds::official)
+    }
 
-        // Spec 6.1 priority: the remote decides identity, because the same repository
-        // is cloned to different paths on different machines. The path is only a
-        // fallback, and is kept distinguishable ("local:") so a split is visible in
-        // diagnostics rather than looking like a second repository.
-        let repository_id = CanonicalRepositoryId(
-            match payload
-                .get("repo_remote_url")
-                .and_then(|v| v.as_str())
-                .and_then(devchievements_events::repository::RepositoryIdentity::from_remote_url)
-            {
-                Some(identity) => identity.canonical_id,
-                None => format!("local:{git_dir}"),
-            },
-        );
-
+    fn commit_event(
+        &self,
+        record: &HookRecord<'_>,
+        repository_id: String,
+        occurred_ms: i64,
+    ) -> Option<Event> {
         let local_date = devchievements_core::local_date_at(
             occurred_ms,
             &self.config.timezone,
             devchievements_core::DayBoundary::from_minutes(self.config.day_start_minutes).ok()?,
         )?;
-
-        let event_type = match hook {
-            "post-merge" => EventType::LocalMerge,
-            _ => EventType::CommitCreated,
-        };
-
         Some(Event {
-            event_id: EventId::new(event_id)?,
-            event_type,
+            event_id: EventId::new(record.event_id)?,
+            event_type: EventType::CommitCreated,
             source: EventSource::LocalGitHook,
             source_confidence: SourceConfidence::VerifiedLocal,
-            canonical_repository_id: repository_id,
+            canonical_repository_id: CanonicalRepositoryId(repository_id),
             external_id: None,
-            commit_sha: Some(commit_sha.to_string()),
+            commit_sha: Some(record.commit_sha.to_string()),
             occurred_at: occurred_ms,
             observed_at: occurred_ms,
             received_at: (self.clock)(),
             local_date: LocalDate::new(local_date)?,
             timezone: self.config.timezone.clone(),
             date_policy: self.config.day_start_minutes,
-            payload: serde_json::json!({ "author_email": author_email }).to_string(),
+            payload: serde_json::json!({ "author_email": record.author_email }).to_string(),
             schema_version: SchemaVersion(1),
         })
     }
@@ -581,9 +579,81 @@ impl Companion {
     }
 }
 
+/// What the helper wrote about one hook call, and what follows from it.
+struct HookRecord<'a> {
+    event_id: &'a str,
+    commit_sha: &'a str,
+    git_dir: &'a str,
+    remote_url: Option<&'a str>,
+    author_email: &'a str,
+    /// Commits replaced by newer versions of themselves.
+    rewrites: Vec<(String, String)>,
+    /// When the commit happened, if it may count as a new one.
+    counts_at: Option<i64>,
+}
+
+impl<'a> HookRecord<'a> {
+    /// Records of older helpers lack the facts added later; they then count the way
+    /// they did, except that `post-rewrite` and `post-merge` never announce a new
+    /// commit of their own.
+    fn parse(payload: &'a serde_json::Value) -> Option<Self> {
+        let text = |name: &str| payload.get(name).and_then(|v| v.as_str());
+        let flag = |name: &str| payload.get(name).and_then(|v| v.as_bool()) == Some(true);
+        let hook = text("hook")?;
+        let commit_sha = text("commit_sha")?;
+        let occurred_ms = payload.get("occurred_ms")?.as_i64()?;
+        let action = text("action").unwrap_or("");
+
+        let mut rewrites: Vec<(String, String)> = payload
+            .get("rewrites")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let amended = action == "commit (amend)";
+        if hook == "post-commit" && amended {
+            if let Some(previous) = text("previous_sha").filter(|old| *old != commit_sha) {
+                rewrites.push((previous.to_string(), commit_sha.to_string()));
+            }
+        }
+
+        let parents = payload
+            .get("parents")
+            .and_then(|v| v.as_array())
+            .map_or(1, Vec::len);
+        // While rebasing, only a commit the user makes themselves is new. The others
+        // are existing commits being replayed; `post-rewrite` says which.
+        let replayed = flag("rebasing") && action != "commit";
+        let counts = hook == "post-commit" && parents < 2 && !flag("empty") && !replayed;
+
+        Some(HookRecord {
+            event_id: text("event_id")?,
+            commit_sha,
+            git_dir: text("repo_git_dir")?,
+            remote_url: text("repo_remote_url"),
+            author_email: text("author_email").unwrap_or(""),
+            rewrites,
+            counts_at: counts.then(|| {
+                // An amended commit whose original was never seen, because the hook is
+                // newer than it, belongs to the day it was written.
+                if amended {
+                    payload
+                        .get("authored_ms")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(occurred_ms)
+                } else {
+                    occurred_ms
+                }
+            }),
+        })
+    }
+}
+
 enum IngestResult {
-    Ingested { notifications: usize },
+    Ingested {
+        notifications: usize,
+    },
     Duplicate,
+    /// Understood, and not a commit to count: a merge, an empty commit, a rebase step.
+    NotCounted,
     Refused,
 }
 

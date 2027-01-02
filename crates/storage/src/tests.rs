@@ -408,9 +408,13 @@ async fn projections_can_be_rebuilt_from_the_event_log() {
         .expect("count");
     assert_eq!(before, 3);
 
-    let replayed = projections::rebuild_from_events(&pool, 9_999)
-        .await
-        .expect("rebuild");
+    let replayed = projections::rebuild_from_events(
+        &pool,
+        9_999,
+        &devchievements_daily_rank::DailyRankThresholds::official(),
+    )
+    .await
+    .expect("rebuild");
     assert_eq!(replayed, 3);
 
     let after = projections::repository_commit_count(&pool, "github:o/r")
@@ -1489,9 +1493,13 @@ async fn a_rebuild_produces_the_same_global_numbers_as_live_ingestion() {
     // does not ADD any, because a rebuild is a recomputation, not a new event.
     let queued_before = ingest::outbox_counts(&pool).await.expect("outbox");
 
-    projections::rebuild_from_events(&pool, 0)
-        .await
-        .expect("rebuild");
+    projections::rebuild_from_events(
+        &pool,
+        0,
+        &devchievements_daily_rank::DailyRankThresholds::official(),
+    )
+    .await
+    .expect("rebuild");
 
     assert_eq!(
         projections::global_commit_total(&pool)
@@ -1617,9 +1625,13 @@ async fn a_rebuild_reproduces_the_browser_counters() {
     assert_eq!(before.release_count, 1);
     assert_eq!(before.star_given_count, 1);
 
-    projections::rebuild_from_events(&pool, 9_999)
-        .await
-        .expect("rebuild");
+    projections::rebuild_from_events(
+        &pool,
+        9_999,
+        &devchievements_daily_rank::DailyRankThresholds::official(),
+    )
+    .await
+    .expect("rebuild");
 
     assert_eq!(
         projections::browser_totals(&pool).await.expect("totals"),

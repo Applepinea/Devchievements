@@ -1,6 +1,6 @@
 # ADR-0004：Amend / Rebase 的分类等待窗口
 
-- **状态**：**Accepted（数值为 Provisional，需跨版本复测）**
+- **状态**：**已被 [ADR-0030](0030-counting-rewritten-commits.md) 取代**，以下仅作实验记录
 - **日期**：2026-11-16
 - **相关规范章节**：§9.6、§9.7、§30.3
 - **证据**：[git-behavior-experiments.md](../development/git-behavior-experiments.md) §2.3、§2.4

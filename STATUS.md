@@ -177,7 +177,7 @@ T10 的验收要求是「随机抽 10 个 Tested 项，命令都能复现」。2
 | 3a.4 | IndexedDB 持久化 + 独立 Outbox | `Tested`（逻辑）/ `Platform Unverified`（浏览器内） | IndexedDB v3 新增 `outbox`；入队即投、1/2/4…分钟退避（≤1 h）、`chrome.alarms` 每 5 分钟与启动时重试、30 天放弃；`outbox.test.ts` 8 项。ADR-0025 |
 | 3a.5 | 浏览器通知与音效 | `Implemented` / `Platform Unverified` | ADR-0018 下成就通知只在桌面端；扩展只做连接状态：角标显示待发数，断线时一条系统通知，恢复后重置。浏览器端不播放音效（音效属于桌面端） |
 | 3a.6 | 浏览器端设置/Dashboard/图鉴 | `Implemented` / `Platform Unverified` | 弹窗四页：活动（IndexedDB）、状态（Outbox）、成就（桌面端写出的只读摘要，经 host 的 `devch:query`；离线显示缓存）、设置（检测开关、断线提示开关）。host 查询 1 项、摘要内容 1 项、设置 2 项、摘要解析 1 项测试 |
-| 3a.7 | 仓库身份映射（remote → canonical） | `Tested` | 钩子记录 remote；hook 与 browser 归并为同一仓库；无 remote 保持 local |
+| 3a.7 | 仓库身份映射（remote → canonical） | `Tested` | 钩子、历史导入与浏览器共用一个编号，旧编号自动合并（[ADR-0031](docs/decisions/0031-repository-identity.md)）。`apps/helper/tests/counting.rs` 用真实 Git、真实 Hook 与数据库验证 10 个场景（Linux），含 amend、rebase、冲突、squash、乱序到达、后加 remote（[ADR-0030](docs/decisions/0030-counting-rewritten-commits.md)）。Windows 版 helper 只在 Wine 下核对过输出 |
 | 3a.9 | 用户身份映射（GitHub Login → Email） | `Tested` | 设置界面可编辑；`login-mapping` e2e 7 项（未映射拒绝 → 映射后计数） |
 | 3a.8 | Service Worker 回收后状态恢复 | `Tested` | `service-worker-restart` e2e：真实停掉 worker 后数据仍在 |
 

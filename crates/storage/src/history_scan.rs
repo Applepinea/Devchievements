@@ -32,6 +32,8 @@ pub struct ScannedCommit {
     pub sha: String,
     /// How many parents it has; two or more means a merge.
     pub parent_count: usize,
+    /// Whether it changes no file (spec 8.1).
+    pub is_empty: bool,
     /// Author email, used for the identity filter.
     pub author_email: String,
     /// Committer timestamp in milliseconds.
@@ -66,7 +68,7 @@ impl Default for ImportOptions {
 pub struct ImportReport {
     /// Commits found in the repository.
     pub scanned: usize,
-    /// Commits whose author matched a configured email.
+    /// Commits by a configured email that count: not merges, not empty ones.
     pub matched: usize,
     /// Commits actually recorded.
     pub ingested: usize,
@@ -90,7 +92,7 @@ pub fn scan_repository(repo_dir: &Path) -> Result<Vec<ScannedCommit>, String> {
     // 0x1f separates fields and 0x1e separates records. The subject is deliberately
     // omitted: importing does not use it, and it needlessly enlarges Git's output for
     // large histories.
-    let format = "--format=%H%x1f%P%x1f%ae%x1f%ct%x1e";
+    let format = "--format=%H%x1f%P%x1f%ae%x1f%ct%x1f%T%x1e";
     let output = Command::new("git")
         .current_dir(repo_dir)
         .args([
@@ -114,6 +116,8 @@ pub fn scan_repository(repo_dir: &Path) -> Result<Vec<ScannedCommit>, String> {
 
     let text = String::from_utf8_lossy(&output.stdout);
     let mut commits = Vec::new();
+    let mut trees: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let mut first_parents = Vec::new();
 
     for record in text.split('\u{1e}') {
         let record = record.trim_matches(['\n', '\r']);
@@ -121,9 +125,13 @@ pub fn scan_repository(repo_dir: &Path) -> Result<Vec<ScannedCommit>, String> {
             continue;
         }
         let mut fields = record.split('\u{1f}');
-        let (Some(sha), Some(parents), Some(email), Some(seconds)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
+        let (Some(sha), Some(parents), Some(email), Some(seconds), Some(tree)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             continue;
         };
 
@@ -131,16 +139,34 @@ pub fn scan_repository(repo_dir: &Path) -> Result<Vec<ScannedCommit>, String> {
             continue;
         };
 
+        trees.insert(sha.trim(), tree.trim());
+        first_parents.push((tree.trim(), parents.split_whitespace().next()));
         commits.push(ScannedCommit {
             sha: sha.trim().to_string(),
             parent_count: parents.split_whitespace().count(),
+            is_empty: false,
             author_email: email.trim().to_string(),
             committed_at_ms: seconds.saturating_mul(1000),
         });
     }
 
+    // Parents come after their children in the log, so this needs the whole of it. A
+    // parent missing from it (a shallow clone) leaves the commit counted.
+    for (commit, (tree, parent)) in commits.iter_mut().zip(first_parents) {
+        commit.is_empty = match parent {
+            Some(parent) => trees.get(parent) == Some(&tree),
+            None => EMPTY_TREES.contains(&tree),
+        };
+    }
+
     Ok(commits)
 }
+
+/// The tree without any file, in SHA-1 and SHA-256 repositories.
+const EMPTY_TREES: [&str; 2] = [
+    "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+];
 
 /// Import one repository's history (spec 11.2).
 ///
@@ -166,17 +192,14 @@ pub async fn import_repository(
     let batch_size = options.batch_size.max(1);
     report.matched = scanned
         .iter()
-        .filter(|commit| identity.owns_email(&commit.author_email))
+        .filter(|commit| counts(commit, identity))
         .count();
 
     // Keep only one bounded chunk of references. The source scan remains a Vec for
     // now, but avoids an additional allocation proportional to the user's history.
     let mut batch = Vec::with_capacity(batch_size);
     let mut batch_index = 0usize;
-    for commit in scanned
-        .iter()
-        .filter(|commit| identity.owns_email(&commit.author_email))
-    {
+    for commit in scanned.iter().filter(|commit| counts(commit, identity)) {
         if batch.is_empty() && cancel.load(Ordering::SeqCst) {
             report.cancelled = true;
             break;
@@ -221,11 +244,23 @@ pub async fn import_repository(
 
     // Spec 11.2: rebuild projections once the import finishes, so backfill and the live
     // counters agree.
-    projections::rebuild_from_events(pool, ctx.clock.now_unix_millis())
-        .await
-        .map_err(|e| e.to_string())?;
+    projections::rebuild_from_events(
+        pool,
+        ctx.clock.now_unix_millis(),
+        &ctx.config.daily_rank_thresholds(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     Ok(report)
+}
+
+/// Whether a commit belongs in the statistics (spec 8.1, 11.2).
+///
+/// The others are not stored: a stored commit is counted whenever the totals are
+/// rebuilt from the events.
+fn counts(commit: &ScannedCommit, identity: &Identity) -> bool {
+    commit.parent_count < 2 && !commit.is_empty && identity.owns_email(&commit.author_email)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -251,10 +286,7 @@ async fn import_batch(
             author_email: commit.author_email.clone(),
             committed_at_ms: commit.committed_at_ms,
             parent_count: commit.parent_count,
-            // The tree comparison is not available from a log walk; false means
-            // "not known to be empty", which keeps a commit that might be empty.
-            // Empty commits are excluded from counting by the engine, not here.
-            tree_equals_parent: false,
+            tree_equals_parent: commit.is_empty,
         };
         let Some(event) = build_import_event(
             repository_id,
@@ -268,7 +300,7 @@ async fn import_batch(
             continue;
         };
 
-        let facts = ingest::commit_facts(commit.parent_count, false);
+        let facts = ingest::commit_facts(commit.parent_count, commit.is_empty);
         let now = ctx.clock.now_unix_millis();
         match ingest::ingest_import(pool, &event, &facts, now, identity, ctx).await {
             Ok(IngestOutcome::Ingested { .. }) | Ok(IngestOutcome::IngestedSilently) => {
