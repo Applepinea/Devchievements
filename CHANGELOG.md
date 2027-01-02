@@ -2,7 +2,7 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
-## [1.0.0] - 未发布
+## [1.0.0] - 2027-01-02
 
 首个正式版。只支持 Windows 10 / 11。
 
