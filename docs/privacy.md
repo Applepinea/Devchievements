@@ -36,7 +36,8 @@ Everything is stored in a single folder on your computer:
 ```text
 %LOCALAPPDATA%\devchievements\
   companion.db      commit counts, achievements, notification history
-  settings.json     your identity email, language, sound and popup settings
+  settings.json     your identity email, language, sound and popup settings, and the
+                    folders you installed the Git hook in
   spool\            records written by the Git hook; kept up to 7 days after they are read
   assets\           images and sounds you imported yourself
   companion.log     a short log of what the application printed at start-up
@@ -60,11 +61,12 @@ this application.
 
 ## The Git hook
 
-Devchievements works by installing a small hook into the `.git/hooks` folder of the
-repositories you choose. That hook runs after each commit and hands a short record to
+Devchievements works by installing a small hook into the folder Git runs hooks from, in
+the repositories you choose. If that folder is shared with other people or other
+repositories, it asks first. Hooks you already have are kept and keep running. The hook runs after each commit and hands a short record to
 a helper program bundled with Devchievements. The hook is clearly marked, it never
-blocks or alters a commit, and uninstalling Devchievements from its settings page
-removes it.
+blocks or alters a commit, and you can remove it on the Repositories page. The folders
+you installed it in are listed in `settings.json`.
 
 ## The browser extension, if you install it
 

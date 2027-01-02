@@ -41,6 +41,7 @@
 | [0026](0026-user-rule-scope-and-repetition.md) | 自定义成就的统计范围、稀有度、隐藏、可重复与专属资源 | `Accepted` |
 | [0027](0027-time-zone-day-boundary-and-preferences.md) | 时区默认值、日界线、每日等级阈值与新鲜度分档成为用户设置 | `Accepted` |
 | 0028 | 应用内更新的更新源（仅手动检查） | 见 STATUS |
+| [0029](0029-hook-installation.md) | Hook 安装到 Git 实际使用的目录，且从不写穿已有文件 | `Accepted` |
 | 0006 | 数据模型与投影设计 | 目标 Phase 1 |
 
 | 0008 | Outbox 与通知所有权状态机 | 目标 Phase 1 |

@@ -33,13 +33,21 @@ pub(crate) fn snapshot_path(data_dir: &Path) -> PathBuf {
 /// Returns `Ok(None)` when there is no database yet: a fresh install has nothing
 /// to protect, and creating an empty snapshot would make the rollback path think
 /// there is something to go back to.
-pub(crate) fn snapshot_database(data_dir: &Path) -> Result<Option<PathBuf>, String> {
+///
+/// Asked of SQLite, not of the file system: recent commits are in the log beside the
+/// database file, and a copy of the file alone would leave them out.
+pub(crate) async fn snapshot_database(data_dir: &Path) -> Result<Option<PathBuf>, String> {
     let live = data_dir.join("companion.db");
     if !live.exists() {
         return Ok(None);
     }
     let target = snapshot_path(data_dir);
-    std::fs::copy(&live, &target).map_err(|e| format!("copy {}: {e}", live.display()))?;
+    let pool = devchievements_storage::open(&live)
+        .await
+        .map_err(|e| e.to_string())?;
+    let copied = devchievements_storage::backup::backup(&pool, &target).await;
+    pool.close().await;
+    copied.map_err(|e| format!("copy {}: {e}", live.display()))?;
     Ok(Some(target))
 }
 
@@ -49,28 +57,14 @@ pub(crate) fn has_snapshot(data_dir: &Path) -> bool {
 }
 
 /// Put the pre-update copy back over the live database.
-///
-/// The live file is removed first: SQLite is asked to overwrite a file it may
-/// still have open, and on Windows a copy onto an open file fails outright.
 pub(crate) fn restore_snapshot(data_dir: &Path) -> Result<(), String> {
     let snapshot = snapshot_path(data_dir);
     if !snapshot.exists() {
         return Err("no pre-update snapshot to restore".to_string());
     }
-    let live = data_dir.join("companion.db");
-    for suffix in ["-wal", "-shm", ""] {
-        let path = if suffix.is_empty() {
-            live.clone()
-        } else {
-            PathBuf::from(format!("{}{suffix}", live.display()))
-        };
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
-        }
-    }
-    std::fs::copy(&snapshot, &live).map_err(|e| format!("restore {}: {e}", live.display()))?;
-    std::fs::remove_file(&snapshot).map_err(|e| format!("remove {}: {e}", snapshot.display()))?;
-    Ok(())
+    devchievements_storage::backup::restore(&snapshot, &data_dir.join("companion.db"))
+        .map_err(|e| e.to_string())?;
+    clear_snapshot(data_dir)
 }
 
 /// Drop the pre-update copy: the new version started and migrated successfully.
@@ -109,55 +103,62 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn a_fresh_install_has_nothing_to_snapshot() {
+    /// A database whose only row is still in the log, as after a commit a moment ago.
+    async fn live_database(dir: &Path) -> sqlx::SqlitePool {
+        let pool = devchievements_storage::open(&dir.join("companion.db"))
+            .await
+            .expect("open");
+        sqlx::raw_sql("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('old');")
+            .execute(&pool)
+            .await
+            .expect("write");
+        pool
+    }
+
+    async fn value(path: &Path) -> String {
+        let pool = devchievements_storage::open(path).await.expect("open");
+        let row: (String,) = sqlx::query_as("SELECT v FROM t")
+            .fetch_one(&pool)
+            .await
+            .expect("read");
+        pool.close().await;
+        row.0
+    }
+
+    #[async_std::test]
+    async fn a_fresh_install_has_nothing_to_snapshot() {
         let dir = scratch("fresh");
+        assert_eq!(snapshot_database(&dir).await.expect("snapshot"), None);
         assert!(!has_snapshot(&dir));
-        assert_eq!(snapshot_database(&dir).expect("snapshot"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn the_snapshot_is_a_copy_not_a_move() {
-        let dir = scratch("copy");
-        std::fs::write(dir.join("companion.db"), b"v1").expect("write");
-        let snapshot = snapshot_database(&dir).expect("snapshot").expect("some");
-        assert!(has_snapshot(&dir));
-        assert_eq!(std::fs::read(&snapshot).expect("read"), b"v1");
-        assert_eq!(
-            std::fs::read(dir.join("companion.db")).expect("read live"),
-            b"v1"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn restoring_brings_back_the_old_database_and_drops_the_copy() {
+    #[async_std::test]
+    async fn restoring_brings_back_recent_commits_and_drops_the_copy() {
         let dir = scratch("restore");
-        std::fs::write(dir.join("companion.db"), b"v1").expect("write");
-        snapshot_database(&dir).expect("snapshot");
-        std::fs::write(dir.join("companion.db"), b"broken after update").expect("write");
+        let pool = live_database(&dir).await;
+        let snapshot = snapshot_database(&dir).await.expect("snapshot");
+        assert_eq!(value(&snapshot.expect("some")).await, "old");
+
+        sqlx::query("UPDATE t SET v = 'broken'")
+            .execute(&pool)
+            .await
+            .expect("update");
+        pool.close().await;
         restore_snapshot(&dir).expect("restore");
-        assert_eq!(
-            std::fs::read(dir.join("companion.db")).expect("read"),
-            b"v1"
-        );
         assert!(!has_snapshot(&dir));
+        assert_eq!(value(&dir.join("companion.db")).await, "old");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_successful_start_drops_the_copy_without_touching_the_database() {
+    #[async_std::test]
+    async fn a_successful_start_drops_the_copy_without_touching_the_database() {
         let dir = scratch("clear");
-        std::fs::write(dir.join("companion.db"), b"v1").expect("write");
-        snapshot_database(&dir).expect("snapshot");
-        std::fs::write(dir.join("companion.db"), b"v2 migrated").expect("write");
+        live_database(&dir).await.close().await;
+        snapshot_database(&dir).await.expect("snapshot");
         clear_snapshot(&dir).expect("clear");
         assert!(!has_snapshot(&dir));
-        assert_eq!(
-            std::fs::read(dir.join("companion.db")).expect("read"),
-            b"v2 migrated"
-        );
+        assert_eq!(value(&dir.join("companion.db")).await, "old");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

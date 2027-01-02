@@ -182,15 +182,14 @@ pub async fn link_login_and_replay(login: &str) -> Result<u32, String> {
         return Err("a GitHub login is required".to_string());
     }
 
-    let path = crate::settings_path();
-    let mut stored = crate::settings::Settings::load(&path);
-    let Some(email) = stored.emails.first().cloned() else {
-        return Err("configure your email before linking a GitHub account".to_string());
-    };
-    stored
-        .github_logins
-        .insert(login.clone(), vec![email.clone()]);
-    stored.save(&path).map_err(|e| e.to_string())?;
+    {
+        let mut stored = crate::settings::Settings::edit(&crate::settings_path())?;
+        let Some(email) = stored.emails.first().cloned() else {
+            return Err("configure your email before linking a GitHub account".to_string());
+        };
+        stored.github_logins.insert(login.clone(), vec![email]);
+        stored.commit()?;
+    }
 
     let pool = pool().await?;
     let parked = devchievements_storage::refusals::parked_for_login(&pool, &login)
@@ -543,17 +542,6 @@ pub async fn backup_database() -> Result<devchievements_storage::backup::BackupR
         .map_err(|e| e.to_string())
 }
 
-/// Restore from a backup file. Only safe while nothing else is writing.
-#[tauri::command]
-pub async fn restore_database(path: String) -> Result<(), String> {
-    let data_dir = default_data_dir();
-    devchievements_storage::backup::restore(
-        std::path::Path::new(&path),
-        &data_dir.join("companion.db"),
-    )
-    .map_err(|e| e.to_string())
-}
-
 /// Import one repository's history from a folder the user picked (spec 11.1).
 ///
 /// Silent by construction: the storage layer suppresses per-commit notifications,
@@ -652,53 +640,6 @@ pub fn onboarding_status() -> OnboardingStatus {
         git_has_identity: devchievements_git_hooks::gitread::config_read::git_has_identity(&home),
         helper_available,
     }
-}
-
-/// One hook the installer handled.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HookInstallResult {
-    /// Hook name.
-    pub hook: String,
-    /// What happened, as the installer reported it.
-    pub outcome: String,
-}
-
-/// Install the managed hooks into one repository.
-#[tauri::command]
-pub fn install_hooks(repo_path: String) -> Result<Vec<HookInstallResult>, String> {
-    let repo = std::path::PathBuf::from(&repo_path);
-    let git_dir = repo.join(".git");
-    if !git_dir.is_dir() {
-        return Err(format!("not a git repository: {repo_path}"));
-    }
-
-    // The hook runs from git, not from this app. A helper inside an installed
-    // package cannot be executed that way (measured: access denied under
-    // WindowsApps), so hooks always point at the copy in the data directory.
-    let data_dir_for_helper = default_data_dir();
-    std::fs::create_dir_all(&data_dir_for_helper).map_err(|e| e.to_string())?;
-    let helper = crate::local_helper::ensure(&data_dir_for_helper)?;
-
-    let site = devchievements_git_hooks::hooks::HookSite::resolve(&git_dir, None);
-    let mut results = Vec::new();
-    for name in ["post-commit", "post-rewrite", "post-merge"] {
-        match devchievements_git_hooks::hooks::install(&site, name, &helper) {
-            Ok(outcome) => results.push(HookInstallResult {
-                hook: name.to_string(),
-                outcome: format!("{outcome:?}"),
-            }),
-            Err(e) => return Err(format!("{name}: {e}")),
-        }
-    }
-
-    // The helper refuses to create the data directory (spec 34.1); the installer
-    // owns that, so do it here before any commit can happen.
-    let data_dir = default_data_dir();
-    std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(data_dir.join("spool")).map_err(|e| e.to_string())?;
-
-    Ok(results)
 }
 
 /// Report a JS error to the process log.
@@ -881,10 +822,10 @@ pub fn update_status() -> serde_json::Value {
 /// The UI calls this before handing control to the updater; without it a failed
 /// migration would have no way back.
 #[tauri::command]
-pub fn prepare_update() -> Result<serde_json::Value, String> {
+pub async fn prepare_update() -> Result<serde_json::Value, String> {
     let data_dir = default_data_dir();
     std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
-    let snapshot = update::snapshot_database(&data_dir)?;
+    let snapshot = update::snapshot_database(&data_dir).await?;
     println!(
         "UPDATE prepared snapshot={}",
         snapshot
@@ -911,9 +852,9 @@ pub fn clear_update_snapshot() -> Result<(), String> {
 #[tauri::command]
 pub fn reset_onboarding() -> Result<(), String> {
     let path = settings_path();
-    let mut stored = crate::settings::Settings::load(&path);
+    let mut stored = crate::settings::Settings::edit(&path)?;
     stored.onboarding_completed = false;
-    stored.save(&path).map_err(|e| e.to_string())?;
+    stored.commit()?;
     println!("ONBOARDING reset");
     Ok(())
 }
@@ -922,9 +863,9 @@ pub fn reset_onboarding() -> Result<(), String> {
 #[tauri::command]
 pub fn complete_onboarding() -> Result<(), String> {
     let path = settings_path();
-    let mut stored = crate::settings::Settings::load(&path);
+    let mut stored = crate::settings::Settings::edit(&path)?;
     stored.onboarding_completed = true;
-    stored.save(&path).map_err(|e| e.to_string())?;
+    stored.commit()?;
     println!("ONBOARDING completed");
     Ok(())
 }
@@ -949,20 +890,21 @@ pub fn open_data_folder() -> Result<(), String> {
 #[tauri::command]
 pub async fn clear_data() -> Result<(), String> {
     let dir = default_data_dir();
-    let db = dir.join("companion.db");
-
-    // Deleting while a pool has the file open fails on Windows, so the files are
-    // removed rather than truncated.
-    for suffix in ["", "-wal", "-shm"] {
-        let path = std::path::PathBuf::from(format!("{}{suffix}", db.to_string_lossy()));
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
-        }
-    }
-
+    // The queue first, or a waiting commit would be counted again right after.
     let spool = dir.join("spool");
     if spool.exists() {
         std::fs::remove_dir_all(&spool).map_err(|e| e.to_string())?;
+    }
+    std::fs::create_dir_all(&spool).map_err(|e| e.to_string())?;
+
+    devchievements_storage::backup::clear(&pool().await?)
+        .await
+        .map_err(|e| e.to_string())?;
+    update::clear_snapshot(&dir)?;
+    // The extension's copy of the totals; written again after the next commit.
+    let summary = dir.join(devchievements_companion_core::snapshot::SNAPSHOT_FILE);
+    if summary.exists() {
+        std::fs::remove_file(&summary).map_err(|e| e.to_string())?;
     }
 
     println!("DATA cleared");
@@ -1243,9 +1185,9 @@ pub fn apply_theme(name: String) -> Result<(), String> {
     let popup = crate::theme_store::popup_for(&name, &store)?;
 
     let path = settings_path();
-    let mut stored = crate::settings::Settings::load(&path);
+    let mut stored = crate::settings::Settings::edit(&path)?;
     stored.popup = popup;
-    stored.save(&path).map_err(|e| e.to_string())?;
+    stored.commit()?;
 
     println!("THEME applied name={name}");
     Ok(())
@@ -1282,9 +1224,9 @@ pub fn export_theme(path: String) -> Result<String, String> {
 #[tauri::command]
 pub fn reset_theme() -> Result<(), String> {
     let path = settings_path();
-    let mut stored = crate::settings::Settings::load(&path);
+    let mut stored = crate::settings::Settings::edit(&path)?;
     stored.popup = devchievements_themes::PopupStyle::default();
-    stored.save(&path).map_err(|e| e.to_string())?;
+    stored.commit()?;
     println!("THEME reset");
     Ok(())
 }
@@ -1422,32 +1364,35 @@ pub async fn update_achievement(
     definition: String,
     include_history: Option<bool>,
 ) -> Result<SavedAchievement, String> {
-    let path = settings_path();
-    let mut stored = crate::settings::Settings::load(&path);
-    let parsed: devchievements_achievements::definition::AchievementDefinition =
-        serde_json::from_str(&definition).map_err(|e| e.to_string())?;
-    let Some(index) = stored
-        .user_achievements
-        .iter()
-        .position(|a| a.id == parsed.id)
-    else {
-        return Err(format!("no user achievement with id `{}`", parsed.id));
+    // Its own block: the settings must not stay locked while history is replayed.
+    let achievement = {
+        let mut stored = crate::settings::Settings::edit(&settings_path())?;
+        let parsed: devchievements_achievements::definition::AchievementDefinition =
+            serde_json::from_str(&definition).map_err(|e| e.to_string())?;
+        let Some(index) = stored
+            .user_achievements
+            .iter()
+            .position(|a| a.id == parsed.id)
+        else {
+            return Err(format!("no user achievement with id `{}`", parsed.id));
+        };
+        let others: Vec<String> = stored
+            .user_achievements
+            .iter()
+            .filter(|a| a.id != parsed.id)
+            .map(|a| a.id.clone())
+            .collect();
+        let mut achievement = devchievements_achievements::definition::validate(
+            &parsed,
+            &others,
+            devchievements_achievements::builder::ComplexityLimits::default(),
+        )
+        .map_err(|e| e.to_string())?;
+        achievement.version = stored.user_achievements[index].version.saturating_add(1);
+        stored.user_achievements[index] = achievement.clone();
+        stored.commit()?;
+        achievement
     };
-    let others: Vec<String> = stored
-        .user_achievements
-        .iter()
-        .filter(|a| a.id != parsed.id)
-        .map(|a| a.id.clone())
-        .collect();
-    let mut achievement = devchievements_achievements::definition::validate(
-        &parsed,
-        &others,
-        devchievements_achievements::builder::ComplexityLimits::default(),
-    )
-    .map_err(|e| e.to_string())?;
-    achievement.version = stored.user_achievements[index].version.saturating_add(1);
-    stored.user_achievements[index] = achievement.clone();
-    stored.save(&path).map_err(|e| e.to_string())?;
 
     let backfilled = if include_history.unwrap_or(false) {
         backfill_user_rule(&achievement).await?
@@ -1504,7 +1449,7 @@ pub async fn add_achievement(
 /// Validate and store one user achievement; shared by the page and the CLI flag.
 pub fn store_achievement(definition: &str) -> Result<String, String> {
     let path = settings_path();
-    let mut stored = crate::settings::Settings::load(&path);
+    let mut stored = crate::settings::Settings::edit(&path)?;
     let existing: Vec<String> = stored
         .user_achievements
         .iter()
@@ -1520,7 +1465,7 @@ pub fn store_achievement(definition: &str) -> Result<String, String> {
 
     let id = achievement.id.clone();
     stored.user_achievements.push(achievement);
-    stored.save(&path).map_err(|e| e.to_string())?;
+    stored.commit()?;
 
     println!("ACHIEVEMENT STORED {id}");
     Ok(id)
@@ -1534,13 +1479,13 @@ pub fn store_achievement(definition: &str) -> Result<String, String> {
 #[tauri::command]
 pub fn remove_achievement(id: String) -> Result<(), String> {
     let path = settings_path();
-    let mut stored = crate::settings::Settings::load(&path);
+    let mut stored = crate::settings::Settings::edit(&path)?;
     let before = stored.user_achievements.len();
     stored.user_achievements.retain(|a| a.id != id);
     if stored.user_achievements.len() == before {
         return Err(format!("no user achievement with id `{id}`"));
     }
-    stored.save(&path).map_err(|e| e.to_string())?;
+    stored.commit()?;
     println!("ACHIEVEMENT REMOVED {id}");
     Ok(())
 }

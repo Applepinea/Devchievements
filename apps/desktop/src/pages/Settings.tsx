@@ -368,6 +368,23 @@ export default function Settings() {
     previewSoundSlots().then(setPreviewSlots, () => setPreviewSlots([]));
   }, [load, refreshAssets, refreshSounds, refreshWaiting, refreshThemes]);
 
+  // The tray can switch Privacy Mode while this page is open; without this, saving
+  // would switch it back.
+  useEffect(() => {
+    const sync = async () => {
+      const { privacy } = await getSettings();
+      const saved = JSON.parse(savedJson) as SettingsView;
+      if (privacy === saved.privacy) return;
+      setSavedJson(JSON.stringify({ ...saved, privacy }));
+      setSettings((current) => current && { ...current, privacy });
+    };
+    const onFocus = () => {
+      if (savedJson) void sync().catch(() => undefined);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [savedJson]);
+
   const save = async () => {
     if (!settings) return;
     setSaving(true);
@@ -1096,7 +1113,7 @@ export default function Settings() {
         )}
       </div>
       <p className="muted">
-        {t("Deleting removes the database and the spool. Settings and backups stay.")}
+        {t("Deletes all recorded activity and achievements. Settings and backups stay.")}
       </p>
 
       <div className="row save-bar" role="status">

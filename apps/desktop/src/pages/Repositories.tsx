@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { getRepositories, importHistory, type RepositoryEntry } from "../ipc";
 import { dateTime } from "../format";
 import { t, tf } from "../i18n";
+import WatchedRepositories from "../components/WatchedRepositories";
 
 // Names are aliases: the storage layer never hands the real identifier to the UI
 // (spec 26.2). Everything else on this page comes from the database.
@@ -50,9 +51,7 @@ export default function Repositories() {
   return (
     <>
       <h2>{t("Repositories")}</h2>
-      <p className="muted">
-        {t("Names are aliases, so the real path never appears here.")}
-      </p>
+      <WatchedRepositories />
 
       <h3>{t("Import history")}</h3>
       <p className="muted">
@@ -71,6 +70,7 @@ export default function Repositories() {
       <p className="notice">{notice}</p>
 
       <h3>{t("Known repositories")}</h3>
+      <p className="muted">{t("Recorded activity is listed under aliases, not real names.")}</p>
       {repos.length === 0 ? (
         <p className="muted">
           {t("No repositories yet. Install the hooks, or import a folder above.")}

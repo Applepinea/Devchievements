@@ -88,6 +88,10 @@ pub struct Settings {
     /// Sound overrides, keyed as the sound crate expects (spec 19).
     #[serde(default, rename = "soundOverrides")]
     pub sound_overrides: std::collections::BTreeMap<String, String>,
+    /// Folders the hooks were installed in. Paths of this machine, so they are left
+    /// out of an exported configuration.
+    #[serde(default, rename = "watchedRepositories")]
+    pub watched_repositories: Vec<String>,
     /// User-defined achievements (spec 22).
     ///
     /// Stored as the validated definitions, not the raw submissions: an invalid
@@ -172,28 +176,56 @@ fn default_language() -> String {
     "system".to_string()
 }
 
-/// Copy an unreadable settings file aside so nothing is destroyed.
+/// Keep a copy of a settings file that could not be used.
 ///
-/// The copy is named after the file plus a timestamp, so two bad files do not
-/// overwrite each other, and it lives next to the original because that is where a
-/// user looks first. A copy that fails is not fatal: the caller still falls back to
-/// defaults, and the report says the backup is missing rather than pretending it
-/// succeeded.
-fn copy_aside(path: &std::path::Path, contents: &str) -> Option<std::path::PathBuf> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+/// Named after its content: settings are read on every pass of the drain loop, and a
+/// name with the time in it made a new copy each time.
+fn copy_aside(path: &std::path::Path, contents: &[u8]) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    contents.hash(&mut hasher);
     let name = format!(
-        "{}.corrupt-{stamp}.bak",
+        "{}.corrupt-{:016x}.bak",
         path.file_name()
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "settings.json".to_string())
+            .unwrap_or_else(|| "settings.json".to_string()),
+        hasher.finish()
     );
     let destination = path.with_file_name(name);
-    std::fs::write(&destination, contents)
+    if destination.exists() {
+        return Some(destination);
+    }
+    crate::files::write_atomic(&destination, contents)
         .ok()
         .map(|()| destination)
+}
+
+/// Settings being changed. Holds off every other change in this process until it is
+/// dropped, so that the tray and the window cannot overwrite each other.
+pub struct SettingsEdit {
+    settings: Settings,
+    path: std::path::PathBuf,
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+impl SettingsEdit {
+    /// Write the changes.
+    pub fn commit(&self) -> Result<(), String> {
+        self.settings.save(&self.path).map_err(|e| e.to_string())
+    }
+}
+
+impl std::ops::Deref for SettingsEdit {
+    type Target = Settings;
+    fn deref(&self) -> &Settings {
+        &self.settings
+    }
+}
+
+impl std::ops::DerefMut for SettingsEdit {
+    fn deref_mut(&mut self) -> &mut Settings {
+        &mut self.settings
+    }
 }
 
 impl Default for Settings {
@@ -208,6 +240,7 @@ impl Default for Settings {
             muted: false,
             github_logins: std::collections::BTreeMap::new(),
             sound_overrides: std::collections::BTreeMap::new(),
+            watched_repositories: Vec::new(),
             user_achievements: Vec::new(),
             filters: devchievements_filters::FilterSet::default(),
             popup: devchievements_themes::PopupStyle::default(),
@@ -297,9 +330,16 @@ impl Settings {
     pub fn load_with_report(path: &std::path::Path) -> (Self, LoadReport) {
         let mut report = LoadReport::default();
 
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
             // Absent is the normal first-run state, not a problem worth reporting.
-            return (Settings::default(), report);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (Settings::default(), report);
+            }
+            Err(_) => {
+                report.unreadable = true;
+                return (Settings::default(), report);
+            }
         };
 
         // A UTF-8 BOM is not valid JSON (RFC 8259 section 8.1), but Windows tooling
@@ -307,13 +347,13 @@ impl Settings {
         // and Notepad's "UTF-8 with BOM" option. Without this, a hand-edited settings
         // file is discarded wholesale and every field silently reverts to its default,
         // which is indistinguishable from the app ignoring the edit.
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
+        let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
 
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(json) else {
             // Not JSON at all: keep a copy before falling back, because the user may
             // have hand-edited it and would otherwise have no way back.
             report.unreadable = true;
-            report.backup_path = copy_aside(path, &text);
+            report.backup_path = copy_aside(path, &bytes);
             return (Settings::default(), report);
         };
 
@@ -340,6 +380,7 @@ impl Settings {
         read_field!("muted", settings.muted);
         read_field!("githubLogins", settings.github_logins);
         read_field!("soundOverrides", settings.sound_overrides);
+        read_field!("watchedRepositories", settings.watched_repositories);
         read_field!("userAchievements", settings.user_achievements);
         read_field!("filters", settings.filters);
         read_field!("popup", settings.popup);
@@ -361,7 +402,7 @@ impl Settings {
         if !report.dropped_fields.is_empty() {
             // Also keep the original of a partially-readable file: the fields that
             // were dropped are still in there, and a user may want to recover them.
-            report.backup_path = copy_aside(path, &text);
+            report.backup_path = copy_aside(path, &bytes);
         }
 
         (settings, report)
@@ -369,11 +410,36 @@ impl Settings {
 
     /// Save settings, creating the parent directory if needed.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        let text = serde_json::to_string_pretty(self)?;
+        crate::files::write_atomic(path, (text + "\n").as_bytes())
+    }
+
+    /// Load, change and save in one go.
+    pub fn change(path: &std::path::Path, apply: impl FnOnce(&mut Settings)) -> Result<(), String> {
+        let mut edit = Settings::edit(path)?;
+        apply(&mut edit);
+        edit.commit()
+    }
+
+    /// Load the settings to change them; `commit` writes them back.
+    ///
+    /// Refuses when the file holds something that could neither be read nor copied
+    /// aside: writing would then destroy the only copy.
+    pub fn edit(path: &std::path::Path) -> Result<SettingsEdit, String> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let turn = TURN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (settings, report) = Settings::load_with_report(path);
+        if report.backup_path.is_none() && (report.unreadable || !report.dropped_fields.is_empty())
+        {
+            return Err(format!("{} cannot be read", path.display()));
         }
-        let text = serde_json::to_string_pretty(self).unwrap_or_default();
-        std::fs::write(path, text + "\n")
+        Ok(SettingsEdit {
+            settings,
+            path: path.to_path_buf(),
+            _turn: turn,
+        })
     }
 }
 
@@ -699,5 +765,35 @@ mod tests {
             loaded.rank_table(),
             devchievements_daily_rank::DailyRankThresholds::official()
         );
+    }
+
+    #[test]
+    fn an_unusable_file_is_copied_once_however_often_it_is_read() {
+        let scratch = Scratch::new("copied-once");
+        // UTF-16, which Windows PowerShell writes with `>`.
+        std::fs::write(scratch.file(), b"\xff\xfe{\0}\0").expect("write");
+        let (_, first) = Settings::load_with_report(&scratch.file());
+        let (_, second) = Settings::load_with_report(&scratch.file());
+        assert!(first.unreadable);
+        assert_eq!(first, second);
+        let copy = first.backup_path.expect("copied");
+        assert_eq!(std::fs::read(copy).expect("copy"), b"\xff\xfe{\0}\0");
+    }
+
+    #[test]
+    fn two_changes_at_once_both_survive() {
+        let scratch = Scratch::new("both-survive");
+        let path = scratch.file();
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    let mut edit = Settings::edit(path).expect("edit");
+                    edit.emails.push(format!("{n}@example.com"));
+                    edit.commit().expect("commit");
+                });
+            }
+        });
+        assert_eq!(Settings::load(&path).emails.len(), 8);
     }
 }

@@ -54,6 +54,23 @@ fn is_current(source: &Path, target: &Path) -> bool {
     }
 }
 
+/// Copy the packaged helper over `target`.
+fn refresh(source: &Path, target: &Path) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    // Copy aside first, then rename: a half-written executable that a commit
+    // happens to run is worse than no helper at all.
+    let staging = target.with_extension("exe.tmp");
+    std::fs::copy(source, &staging)
+        .map_err(|e| format!("cannot copy the helper from {}: {e}", source.display()))?;
+    std::fs::rename(&staging, target)
+        .map_err(|e| format!("cannot replace {}: {e}", target.display()))?;
+    println!("HELPER synced from package to {}", target.display());
+    Ok(())
+}
+
 /// Make sure a runnable helper exists, and return where it is.
 ///
 /// Returns `Err` with a sentence a user could act on: the packaged file is missing,
@@ -66,19 +83,17 @@ pub(crate) fn ensure(data_dir: &Path) -> Result<PathBuf, String> {
         if is_current(source, &target) {
             return Ok(target);
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
-        // Copy aside first, then rename: a half-written executable that a commit
-        // happens to run is worse than no helper at all.
-        let staging = target.with_extension("exe.tmp");
-        std::fs::copy(source, &staging)
-            .map_err(|e| format!("cannot copy the helper from {}: {e}", source.display()))?;
-        std::fs::rename(&staging, &target)
-            .map_err(|e| format!("cannot replace {}: {e}", target.display()))?;
-        println!("HELPER synced from package to {}", target.display());
-        return Ok(target);
+        let refreshed = refresh(source, &target);
+        return match refreshed {
+            Ok(()) => Ok(target),
+            // Windows does not replace a program while a commit is running it. The
+            // copy from before the update still records; the next launch tries again.
+            Err(e) if target.is_file() => {
+                println!("HELPER kept the previous copy: {e}");
+                Ok(target)
+            }
+            Err(e) => Err(e),
+        };
     }
 
     // No packaged helper: a development build or a partial install may only have

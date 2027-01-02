@@ -49,11 +49,12 @@ macro_rules! app_commands {
             commands::link_github_login,
             commands::get_about,
             commands::backup_database,
-            commands::restore_database,
             commands::import_history,
             commands::onboarding_status,
             commands::reset_onboarding,
-            commands::install_hooks,
+            watched::install_hooks,
+            watched::watched_repositories,
+            watched::uninstall_hooks,
             commands::complete_onboarding,
             commands::show_popup_preview,
             commands::list_assets,
@@ -221,6 +222,7 @@ mod output_streams {
 pub(crate) mod audio;
 mod autostart;
 mod commands;
+mod files;
 mod local_helper;
 pub(crate) mod popup;
 mod preflight;
@@ -228,6 +230,7 @@ mod settings;
 mod theme_store;
 pub(crate) mod toast;
 mod update;
+mod watched;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
@@ -1049,7 +1052,7 @@ fn get_settings() -> SettingsView {
 #[tauri::command]
 fn save_settings(settings: SettingsView) -> Result<(), String> {
     let path = settings_path();
-    let mut stored = settings::Settings::load(&path);
+    let mut stored = settings::Settings::edit(&path)?;
 
     // Empty rows are a UI artefact of the add/remove flow, not identities.
     stored.emails = settings
@@ -1146,7 +1149,7 @@ fn save_settings(settings: SettingsView) -> Result<(), String> {
     stored.volume = settings.volume.min(100);
     stored.muted = settings.muted;
 
-    stored.save(&path).map_err(|e| e.to_string())?;
+    stored.commit()?;
 
     // Keep the running process in step with what was just written.
     PRIVACY_MODE.store(
@@ -1613,9 +1616,8 @@ fn main() {
             std::process::exit(2);
         };
         let path = settings_path();
-        let mut stored = settings::Settings::load(&path);
-        stored.privacy = mode;
-        match stored.save(&path) {
+        let saved = settings::Settings::change(&path, |stored| stored.privacy = mode);
+        match saved {
             Ok(()) => {
                 println!("PRIVACY {}", mode.as_str());
                 std::process::exit(0);
@@ -1776,7 +1778,7 @@ fn main() {
             println!("HOOKS FAILED: --install-hooks needs a repository path");
             std::process::exit(2);
         };
-        match commands::install_hooks(repo) {
+        match watched::install_hooks(repo, None) {
             Ok(results) => {
                 println!(
                     "{}",
@@ -1823,14 +1825,10 @@ fn main() {
             std::process::exit(2);
         };
         let path = settings_path();
-        let mut stored = settings::Settings::load(&path);
-        stored.notifications = value == "on";
-        match stored.save(&path) {
+        let value = value == "on";
+        match settings::Settings::change(&path, |stored| stored.notifications = value) {
             Ok(()) => {
-                println!(
-                    "NOTIFICATIONS {}",
-                    if stored.notifications { "on" } else { "off" }
-                );
+                println!("NOTIFICATIONS {}", if value { "on" } else { "off" });
                 std::process::exit(0);
             }
             Err(e) => {
@@ -1850,11 +1848,10 @@ fn main() {
             std::process::exit(2);
         };
         let path = settings_path();
-        let mut stored = settings::Settings::load(&path);
-        stored.volume = volume.min(100);
-        match stored.save(&path) {
+        let value = volume.min(100);
+        match settings::Settings::change(&path, |stored| stored.volume = value) {
             Ok(()) => {
-                println!("VOLUME {}", stored.volume);
+                println!("VOLUME {}", value);
                 std::process::exit(0);
             }
             Err(e) => {
@@ -1870,11 +1867,10 @@ fn main() {
             std::process::exit(2);
         };
         let path = settings_path();
-        let mut stored = settings::Settings::load(&path);
-        stored.muted = value == "on";
-        match stored.save(&path) {
+        let value = value == "on";
+        match settings::Settings::change(&path, |stored| stored.muted = value) {
             Ok(()) => {
-                println!("MUTED {}", if stored.muted { "on" } else { "off" });
+                println!("MUTED {}", if value { "on" } else { "off" });
                 std::process::exit(0);
             }
             Err(e) => {
@@ -1903,9 +1899,10 @@ fn main() {
         }
 
         let path = settings_path();
-        let mut stored = settings::Settings::load(&path);
-        stored.github_logins.insert(login.clone(), emails.clone());
-        match stored.save(&path) {
+        let mapped = settings::Settings::change(&path, |stored| {
+            stored.github_logins.insert(login.clone(), emails.clone());
+        });
+        match mapped {
             Ok(()) => {
                 println!("MAPPED {login} -> {}", emails.join(","));
                 std::process::exit(0);
@@ -1976,9 +1973,7 @@ fn main() {
         match devchievements_config::ConfigDocument::from_json(&text) {
             Ok(document) => {
                 let path = settings_path();
-                let mut stored = settings::Settings::load(&path);
-                stored.apply_document(document);
-                match stored.save(&path) {
+                match settings::Settings::change(&path, |stored| stored.apply_document(document)) {
                     Ok(()) => {
                         println!("IMPORTED {source}");
                         std::process::exit(0);
@@ -2002,9 +1997,6 @@ fn main() {
             println!("ACHIEVEMENT FAILED: --add-achievement needs a path");
             std::process::exit(2);
         };
-        let path = settings_path();
-        let mut stored = settings::Settings::load(&path);
-
         let text = match std::fs::read_to_string(&source) {
             Ok(text) => text,
             Err(e) => {
@@ -2012,29 +2004,8 @@ fn main() {
                 std::process::exit(1);
             }
         };
-
-        let existing: Vec<String> = stored
-            .user_achievements
-            .iter()
-            .map(|a| a.id.clone())
-            .collect();
-
-        match devchievements_achievements::definition::from_json(
-            &text,
-            &existing,
-            devchievements_achievements::builder::ComplexityLimits::default(),
-        ) {
-            Ok(achievement) => {
-                println!("ACHIEVEMENT OK id={}", achievement.id);
-                let id = achievement.id.clone();
-                stored.user_achievements.push(achievement);
-                if let Err(e) = stored.save(&path) {
-                    println!("ACHIEVEMENT FAILED: {e}");
-                    std::process::exit(1);
-                }
-                println!("ACHIEVEMENT STORED {id}");
-                std::process::exit(0);
-            }
+        match commands::store_achievement(&text) {
+            Ok(_) => std::process::exit(0),
             Err(e) => {
                 println!("ACHIEVEMENT FAILED: {e}");
                 std::process::exit(1);
@@ -2518,16 +2489,17 @@ fn main() {
 
                         // Persist, so the choice survives a restart (spec 26.4).
                         let path = settings_path();
-                        let mut stored = settings::Settings::load(&path);
-                        stored.privacy = if on {
+                        let chosen = if on {
                             settings::PrivacyMode::Privacy
                         } else {
                             settings::PrivacyMode::Normal
                         };
-                        if let Err(e) = stored.save(&path) {
-                            eprintln!("tray: could not save privacy mode: {e}");
+                        let saved =
+                            settings::Settings::change(&path, |stored| stored.privacy = chosen);
+                        if let Err(e) = saved {
+                            println!("TRAY could not save privacy mode: {e}");
                         }
-                        println!("TRAY privacy={}", stored.privacy.as_str());
+                        println!("TRAY privacy={}", chosen.as_str());
                     }
                     _ => {}
                 })

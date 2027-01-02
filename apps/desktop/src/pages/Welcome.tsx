@@ -4,7 +4,6 @@ import {
   completeOnboarding,
   getSettings,
   importHistory,
-  installHooks,
   onboardingStatus,
   openDataFolder,
   openExternal,
@@ -16,6 +15,7 @@ import {
   uiReady,
 } from "../ipc";
 import { t, tf } from "../i18n";
+import InstallHooks from "../components/InstallHooks";
 
 // Spec 25: the first run explains what the companion needs and why. It is a
 // sequence rather than one long form because each step has a precondition: without
@@ -64,7 +64,6 @@ export default function Welcome({
     if (step === "checks" && deps === null) return;
     void uiReady("welcome-" + step);
   }, [step, deps]);
-  const [repoPath, setRepoPath] = useState<string>("");
   const [notice, setNotice] = useState<string>("");
   const [importPath, setImportPath] = useState<string>("");
   const [importing, setImporting] = useState(false);
@@ -97,27 +96,6 @@ export default function Welcome({
     }
     await saveSettings(settings);
     setStep("hooks");
-  };
-
-  const runInstall = async () => {
-    if (!repoPath.trim()) {
-      setNotice(t("Enter the path to a repository."));
-      return;
-    }
-    try {
-      const results = await installHooks(repoPath.trim());
-      setNotice(
-        tf("Installed: {hooks}. Commits in this repository are now captured.", {
-          hooks: results.map((r) => r.hook).join(", "),
-        }),
-      );
-      setImportPath(repoPath.trim());
-      setStep("import");
-    } catch (e) {
-      setNotice(
-        tf("Install failed: {error}", { error: e instanceof Error ? e.message : String(e) }),
-      );
-    }
   };
 
   const runImport = async () => {
@@ -273,27 +251,20 @@ export default function Welcome({
         <>
           <h2>{t("Install the Git hook")}</h2>
           <p className="muted">
-            {t("Point at a repository to start capturing its commits. To add another one later, run this setup again from Settings.")}
+            {t("Point at a repository to start capturing its commits. You can add more later on the Repositories page.")}
           </p>
           {status.helperAvailable ? null : (
             <p className="error">
               {t("The hook helper is missing next to the app, so hooks cannot be installed. Reinstall the companion.")}
             </p>
           )}
-          <div className="row">
-            <input
-              value={repoPath}
-              onChange={(e) => setRepoPath(e.target.value)}
-              placeholder={t("C:\\path\\to\\repo")}
-            />
-            <button
-              onClick={() => void runInstall()}
-              disabled={!status.helperAvailable}
-            >
-              {t("Install")}
-            </button>
-          </div>
-          <p className="notice">{notice}</p>
+          <InstallHooks
+            disabled={!status.helperAvailable}
+            onInstalled={(path) => {
+              setImportPath(path);
+              setStep("import");
+            }}
+          />
           <button className="ghost" onClick={() => setStep("extension")}>
             {t("Skip for now")}
           </button>

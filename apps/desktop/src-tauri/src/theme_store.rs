@@ -97,9 +97,6 @@ pub fn load_themes(path: &Path) -> Vec<Theme> {
 
 /// Write the stored packages, creating the parent directory if needed.
 pub fn save_themes(path: &Path, themes: &[Theme]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let document = ThemesFile {
         schema_version: THEME_SCHEMA_VERSION,
         themes: themes.to_vec(),
@@ -108,7 +105,7 @@ pub fn save_themes(path: &Path, themes: &[Theme]) -> std::io::Result<()> {
     // defaulting keeps a future field that can fail from writing an empty file.
     let text = serde_json::to_string_pretty(&document)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(path, text + "\n")
+    crate::files::write_atomic(path, (text + "\n").as_bytes())
 }
 
 /// Read one package from disk and validate it.
@@ -238,7 +235,7 @@ pub fn export_theme(popup: &PopupStyle, name: &str, destination: &Path) -> Resul
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let text = serde_json::to_string_pretty(&theme).map_err(|e| e.to_string())?;
-    std::fs::write(destination, text + "\n").map_err(|e| e.to_string())
+    crate::files::write_atomic(destination, (text + "\n").as_bytes()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

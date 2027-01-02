@@ -47,10 +47,8 @@ pub enum HookError {
         /// Underlying error.
         source: std::io::Error,
     },
-    /// The repository has no hooks directory and it could not be created.
-    NoHooksDirectory(PathBuf),
-    /// An existing hook is ours but from a newer version we do not understand.
-    NewerVersion(u32),
+    /// Git could not answer, usually because the folder is not a repository.
+    Git(String),
 }
 
 impl std::fmt::Display for HookError {
@@ -59,15 +57,7 @@ impl std::fmt::Display for HookError {
             HookError::Io { path, source } => {
                 write!(f, "hook io error at {}: {source}", path.display())
             }
-            HookError::NoHooksDirectory(p) => {
-                write!(f, "hooks directory is missing: {}", p.display())
-            }
-            HookError::NewerVersion(v) => {
-                write!(
-                    f,
-                    "existing hook is version {v}, newer than this build understands"
-                )
-            }
+            HookError::Git(message) => write!(f, "{message}"),
         }
     }
 }
@@ -109,43 +99,58 @@ pub enum UninstallOutcome {
     },
 }
 
+/// Who else is affected by writing into a hooks directory (spec 9.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HooksScope {
+    /// The repository's own hooks directory.
+    Repository,
+    /// A folder in the working tree that Git ignores, such as Husky's `.husky/_`.
+    IgnoredFolder,
+    /// A folder that is committed, or that lies outside this repository: other
+    /// people or other repositories run what is in it.
+    Shared,
+}
+
 /// Where a hook lives and what we know about it.
 #[derive(Debug, Clone)]
 pub struct HookSite {
     /// The hooks directory actually in effect.
     pub hooks_dir: PathBuf,
-    /// Whether this directory is shared between repositories (spec 9.4).
-    pub shared: bool,
+    /// Who else uses that directory.
+    pub scope: HooksScope,
 }
 
 impl HookSite {
-    /// Resolve the hooks directory for a repository.
+    /// Find the hooks directory Git really uses for the repository at `start`.
     ///
-    /// Honours `core.hooksPath` (spec 9.3): installing into `.git/hooks` when the
-    /// repository points elsewhere would silently never run.
-    pub fn resolve(git_dir: &Path, configured_hooks_path: Option<&str>) -> Self {
-        match configured_hooks_path {
-            Some(path) if !path.trim().is_empty() => {
-                let trimmed = path.trim();
-                let as_path = PathBuf::from(trimmed);
-                let resolved = if as_path.is_absolute() {
-                    as_path
-                } else {
-                    git_dir.join(as_path)
-                };
-                HookSite {
-                    hooks_dir: resolved,
-                    // A configured hooks path is usually deliberate sharing between
-                    // repositories, which materially changes the warning we owe the
-                    // user (spec 9.4).
-                    shared: true,
-                }
-            }
-            _ => HookSite {
-                hooks_dir: git_dir.join("hooks"),
-                shared: false,
-            },
-        }
+    /// Git is asked instead of reading the config here: `core.hooksPath` can come from
+    /// any config file or include, and linked worktrees and submodules keep their hooks
+    /// elsewhere. Installing where Git does not look means nothing is ever counted.
+    pub fn for_repository(start: &Path) -> Result<Self, HookError> {
+        let root = PathBuf::from(git_output(start, &["rev-parse", "--show-toplevel"])?);
+        // A relative hooksPath is relative to the top of the working tree, so ask there.
+        let hooks_dir = root.join(git_output(&root, &["rev-parse", "--git-path", "hooks"])?);
+        let configured = git_output(&root, &["config", "--get", "core.hooksPath"])
+            .is_ok_and(|path| !path.is_empty());
+
+        let scope = if !configured {
+            HooksScope::Repository
+        } else if hooks_dir.starts_with(&root)
+            && git_output(
+                &root,
+                &[
+                    "check-ignore",
+                    "--",
+                    &hooks_dir.join(MANAGED_HOOKS[0]).to_string_lossy(),
+                ],
+            )
+            .is_ok()
+        {
+            HooksScope::IgnoredFolder
+        } else {
+            HooksScope::Shared
+        };
+        Ok(HookSite { hooks_dir, scope })
     }
 
     /// The path of a managed hook.
@@ -157,6 +162,29 @@ impl HookSite {
     pub fn backup_path(&self, name: &str) -> PathBuf {
         self.hooks_dir.join(format!("{name}.devchievements-backup"))
     }
+
+    /// Whether our hook is in place under this name.
+    pub fn is_installed(&self, name: &str) -> bool {
+        fs::read(self.hook_path(name)).is_ok_and(|bytes| is_managed_hook(&bytes))
+    }
+}
+
+/// Run a read-only Git query and return its trimmed output.
+fn git_output(dir: &Path, args: &[&str]) -> Result<String, HookError> {
+    let output = crate::gitread::config_read::git_command()
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .map_err(|source| HookError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+    if !output.status.success() {
+        return Err(HookError::Git(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// The generated hook body.
@@ -164,9 +192,45 @@ impl HookSite {
 /// Deliberately tiny and defensive: it must never fail the commit. Every failure
 /// path ends with `exit 0`, and a missing Helper is not even an error.
 pub fn render_hook(name: &str, helper_path: &Path) -> String {
-    let helper = helper_path.to_string_lossy().replace('\\', "/");
+    let helper = helper_path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('\'', r"'\''");
+    // Only post-rewrite gets data on stdin, and both programs need all of it.
+    let (read_input, feed) = if name == "post-rewrite" {
+        ("INPUT=\"$(cat)\"\n", "printf '%s\\n' \"$INPUT\" | ")
+    } else {
+        ("", "")
+    };
     format!(
-        "#!/bin/sh\n{HOOK_MARKER}\n# version {HOOK_SCRIPT_VERSION}\n# Generated file: do not edit; uninstall removes it.\n\nHELPER=\"{helper}\"\n\n# A missing Helper must never break the commit (spec 9.4).\nif [ -x \"$HELPER\" ]; then\n  \"$HELPER\" hook '{name}' \"$@\" || true\nfi\n\n# Chain to the hook this replaced, if any.\nBACKUP=\"$(dirname \"$0\")/{name}.devchievements-backup\"\nif [ -x \"$BACKUP\" ]; then\n  \"$BACKUP\" \"$@\" || true\nfi\n\nexit 0\n"
+        r#"#!/bin/sh
+{HOOK_MARKER}
+# version {HOOK_SCRIPT_VERSION}
+# Generated file: do not edit; uninstall removes it.
+
+HELPER='{helper}'
+{read_input}
+# A missing Helper must never break the commit (spec 9.4).
+if [ -x "$HELPER" ]; then
+  {feed}"$HELPER" hook '{name}' "$@" || true
+fi
+
+# Chain to the hook this replaced, if any. A plain sh script is sourced so that it
+# still sees the hook's own name in $0, which Husky depends on.
+BACKUP="$0.devchievements-backup"
+if [ -x "$BACKUP" ]; then
+  FIRST=
+  IFS= read -r FIRST < "$BACKUP" || true
+  case "$FIRST" in
+    '#!/bin/sh' | '#!/usr/bin/sh' | '#!/usr/bin/env sh')
+      {feed}sh -c '. "$0.devchievements-backup"' "$0" "$@" || true ;;
+    *)
+      {feed}"$BACKUP" "$@" || true ;;
+  esac
+fi
+
+exit 0
+"#
     )
 }
 
@@ -181,101 +245,140 @@ fn content_hash(bytes: &[u8]) -> u64 {
 }
 
 /// Whether a file is a hook we generated.
-pub fn is_managed_hook(contents: &str) -> bool {
-    contents.contains(HOOK_MARKER)
+///
+/// Bytes, because a user's hook may be in any encoding.
+pub fn is_managed_hook(contents: &[u8]) -> bool {
+    contents
+        .windows(HOOK_MARKER.len())
+        .any(|window| window == HOOK_MARKER.as_bytes())
+}
+
+/// Whether anything has this name. A link whose target is gone still counts: it is
+/// the user's, and replacing it would lose it.
+fn present(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+fn rename(from: &Path, to: &Path) -> Result<(), HookError> {
+    fs::rename(from, to).map_err(|source| HookError::Io {
+        path: to.to_path_buf(),
+        source,
+    })
+}
+
+/// The first unused `<path>-N`.
+fn free_name(path: &Path) -> PathBuf {
+    let mut n = 1u32;
+    loop {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!("-{n}"));
+        let candidate = PathBuf::from(name);
+        if !present(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 /// Install (or upgrade) a managed hook.
+///
+/// Whatever is in place is moved aside, never written through: a hook can be a link
+/// to a script in the working tree.
 pub fn install(
     site: &HookSite,
     name: &str,
     helper_path: &Path,
 ) -> Result<InstallOutcome, HookError> {
-    fs::create_dir_all(&site.hooks_dir).map_err(|e| HookError::Io {
+    fs::create_dir_all(&site.hooks_dir).map_err(|source| HookError::Io {
         path: site.hooks_dir.clone(),
-        source: e,
+        source,
     })?;
 
     let target = site.hook_path(name);
     let backup = site.backup_path(name);
     let rendered = render_hook(name, helper_path);
+    let existing = fs::read(&target).ok();
+    let ours = existing.as_deref().is_some_and(is_managed_hook) && !is_link(&target);
 
-    if target.exists() {
-        let existing = fs::read_to_string(&target).map_err(|e| HookError::Io {
-            path: target.clone(),
-            source: e,
-        })?;
-
-        if is_managed_hook(&existing) {
-            if existing == rendered {
-                return Ok(InstallOutcome::AlreadyInstalled);
-            }
-            // Record what we are about to replace so uninstall can still tell whether
-            // the user edited it afterwards.
-            write_hash_record(&target, &existing)?;
-            fs::write(&target, &rendered).map_err(|e| HookError::Io {
-                path: target.clone(),
-                source: e,
-            })?;
-            make_executable(&target)?;
-            return Ok(InstallOutcome::Upgraded);
-        }
-
-        // Someone else's hook: preserve it byte-for-byte, then chain.
-        if backup.exists() {
-            // Never overwrite an earlier backup: that would destroy the user's
-            // original after a reinstall.
-            return install_over(
-                &target,
-                &rendered,
-                InstallOutcome::InstalledChained {
-                    backup: backup.clone(),
-                },
-            );
-        }
-        fs::copy(&target, &backup).map_err(|e| HookError::Io {
-            path: backup.clone(),
-            source: e,
-        })?;
-        make_executable(&backup)?;
-        return install_over(
-            &target,
-            &rendered,
-            InstallOutcome::InstalledChained {
-                backup: backup.clone(),
-            },
-        );
+    if ours && existing.as_deref() == Some(rendered.as_bytes()) {
+        // Rewritten because a record that does not match would block uninstalling.
+        write_hash_record(&target, &rendered)?;
+        return Ok(InstallOutcome::AlreadyInstalled);
     }
 
-    install_over(&target, &rendered, InstallOutcome::InstalledFresh)
+    // Complete before anything moves, so a full disk cannot leave half a hook.
+    let staged = site.hooks_dir.join(format!("{name}.devchievements-tmp"));
+    let staging = fs::write(&staged, &rendered)
+        .map_err(|source| HookError::Io {
+            path: staged.clone(),
+            source,
+        })
+        .and_then(|()| make_executable(&staged));
+    if let Err(error) = staging {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
+
+    let outcome = if ours {
+        // Edited by the user: keep their version (spec 9.4).
+        if !matches_record(&target, existing.as_deref().unwrap_or_default()) {
+            let kept = free_name(&site.hooks_dir.join(format!("{name}.devchievements-edited")));
+            fs::copy(&target, &kept).map_err(|source| HookError::Io { path: kept, source })?;
+        }
+        InstallOutcome::Upgraded
+    } else if present(&target) {
+        // The hook in use is the one to chain to; an older original is only kept.
+        if present(&backup) {
+            rename(&backup, &free_name(&backup))?;
+        }
+        rename(&target, &backup)?;
+        InstallOutcome::InstalledChained {
+            backup: backup.clone(),
+        }
+    } else if present(&backup) {
+        InstallOutcome::InstalledChained {
+            backup: backup.clone(),
+        }
+    } else {
+        InstallOutcome::InstalledFresh
+    };
+
+    if let Err(error) = rename(&staged, &target) {
+        let _ = fs::remove_file(&staged);
+        if !present(&target) && present(&backup) {
+            let _ = fs::rename(&backup, &target);
+        }
+        return Err(error);
+    }
+    write_hash_record(&target, &rendered)?;
+    Ok(outcome)
 }
 
-fn install_over(
-    target: &Path,
-    rendered: &str,
-    outcome: InstallOutcome,
-) -> Result<InstallOutcome, HookError> {
-    fs::write(target, rendered).map_err(|e| HookError::Io {
-        path: target.to_path_buf(),
-        source: e,
-    })?;
-    make_executable(target)?;
-    write_hash_record(target, rendered)?;
-    Ok(outcome)
+fn hash_record_path(target: &Path) -> PathBuf {
+    target.with_extension("devchievements-hash")
+}
+
+/// Whether the content is what we recorded writing.
+fn matches_record(target: &Path, contents: &[u8]) -> bool {
+    fs::read_to_string(hash_record_path(target))
+        .is_ok_and(|recorded| recorded.trim() == format!("{:016x}", content_hash(contents)))
 }
 
 /// Remember the hash of the bytes we wrote.
 fn write_hash_record(target: &Path, contents: &str) -> Result<(), HookError> {
-    let record = target.with_extension("devchievements-hash");
+    let record = hash_record_path(target);
     fs::write(
         &record,
         format!("{:016x}\n", content_hash(contents.as_bytes())),
     )
-    .map_err(|e| HookError::Io {
-        path: record.clone(),
-        source: e,
-    })?;
-    Ok(())
+    .map_err(|source| HookError::Io {
+        path: record,
+        source,
+    })
 }
 
 #[cfg(unix)]
@@ -306,47 +409,35 @@ pub fn uninstall(site: &HookSite, name: &str) -> Result<UninstallOutcome, HookEr
     let target = site.hook_path(name);
     let backup = site.backup_path(name);
 
-    if !target.exists() {
-        return Ok(UninstallOutcome::NothingToDo);
-    }
-
-    let existing = fs::read_to_string(&target).map_err(|e| HookError::Io {
-        path: target.clone(),
-        source: e,
-    })?;
-
-    if !is_managed_hook(&existing) {
-        // Not ours: touching it would be destructive.
-        return Ok(UninstallOutcome::NothingToDo);
-    }
-
-    // If the user edited OUR script after install, leave it alone (spec 9.4).
-    let record = target.with_extension("devchievements-hash");
-    if let Ok(recorded) = fs::read_to_string(&record) {
-        let recorded = recorded.trim();
-        let expected = content_hash(existing.as_bytes());
-        if !recorded.is_empty() && recorded != format!("{expected:016x}") {
+    if present(&target) {
+        let existing = fs::read(&target).unwrap_or_default();
+        if is_link(&target) || !is_managed_hook(&existing) {
+            // Not ours: touching it would be destructive.
+            return Ok(UninstallOutcome::NothingToDo);
+        }
+        // If the user edited OUR script after install, leave it alone (spec 9.4).
+        // Without a record there is nothing to compare with, so it is removed.
+        if hash_record_path(&target).exists() && !matches_record(&target, &existing) {
             return Ok(UninstallOutcome::LeftModified { path: target });
         }
+    } else if !present(&backup) {
+        return Ok(UninstallOutcome::NothingToDo);
     }
 
-    if backup.exists() {
-        fs::rename(&backup, &target).map_err(|e| HookError::Io {
-            path: target.clone(),
-            source: e,
-        })?;
-        let _ = fs::remove_file(&record);
-        return Ok(UninstallOutcome::Restored {
+    let outcome = if present(&backup) {
+        rename(&backup, &target)?;
+        UninstallOutcome::Restored {
             restored_from: backup,
-        });
-    }
-
-    fs::remove_file(&target).map_err(|e| HookError::Io {
-        path: target.clone(),
-        source: e,
-    })?;
-    let _ = fs::remove_file(&record);
-    Ok(UninstallOutcome::Removed)
+        }
+    } else {
+        fs::remove_file(&target).map_err(|source| HookError::Io {
+            path: target.clone(),
+            source,
+        })?;
+        UninstallOutcome::Removed
+    };
+    let _ = fs::remove_file(hash_record_path(&target));
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -359,7 +450,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         HookSite {
             hooks_dir: dir,
-            shared: false,
+            scope: HooksScope::Repository,
         }
     }
 
@@ -393,8 +484,7 @@ mod tests {
         assert_eq!(outcome, InstallOutcome::InstalledFresh);
         assert!(site.hook_path("post-commit").exists());
 
-        let contents = std::fs::read_to_string(site.hook_path("post-commit")).expect("read");
-        assert!(is_managed_hook(&contents));
+        assert!(site.is_installed("post-commit"));
 
         std::fs::remove_dir_all(&site.hooks_dir).ok();
     }
@@ -439,6 +529,106 @@ mod tests {
         install(&site, "post-commit", &helper()).expect("second install");
         let after = std::fs::read_to_string(&backup).expect("backup");
         assert_eq!(before, after, "the original must not be overwritten");
+
+        std::fs::remove_dir_all(&site.hooks_dir).ok();
+    }
+
+    #[test]
+    fn a_newer_user_hook_survives_a_reinstall() {
+        // Another tool, or the user, replaced our script after the first install. What
+        // is in place now is the hook they rely on, not the one from back then.
+        let site = temp_site("newer");
+        let target = site.hook_path("post-commit");
+        std::fs::write(&target, "#!/bin/sh\necho first\n").expect("seed");
+        install(&site, "post-commit", &helper()).expect("first install");
+        std::fs::write(&target, "#!/bin/sh\necho second\n").expect("replace");
+
+        let outcome = install(&site, "post-commit", &helper()).expect("second install");
+        let InstallOutcome::InstalledChained { backup } = outcome else {
+            panic!("expected a chained install, got {outcome:?}");
+        };
+        assert_eq!(
+            std::fs::read_to_string(&backup).expect("backup"),
+            "#!/bin/sh\necho second\n",
+            "the hook that was in use is the one to chain to"
+        );
+        let kept: Vec<String> = std::fs::read_dir(&site.hooks_dir)
+            .expect("dir")
+            .flatten()
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .collect();
+        assert!(
+            kept.iter().any(|c| c == "#!/bin/sh\necho first\n"),
+            "the older original must still exist somewhere"
+        );
+
+        std::fs::remove_dir_all(&site.hooks_dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_hook_does_not_have_its_script_overwritten() {
+        // Projects often link .git/hooks/post-commit to a script in the working tree.
+        let site = temp_site("symlink");
+        let script = site.hooks_dir.join("tracked-script.sh");
+        let original = "#!/bin/sh\necho tracked\n";
+        std::fs::write(&script, original).expect("script");
+        let target = site.hook_path("post-commit");
+        std::os::unix::fs::symlink("tracked-script.sh", &target).expect("link");
+
+        install(&site, "post-commit", &helper()).expect("install");
+        assert_eq!(
+            std::fs::read_to_string(&script).expect("script"),
+            original,
+            "installing must not write through the link"
+        );
+
+        let outcome = uninstall(&site, "post-commit").expect("uninstall");
+        assert!(matches!(outcome, UninstallOutcome::Restored { .. }));
+        assert_eq!(
+            std::fs::read_link(&target).expect("still a link"),
+            PathBuf::from("tracked-script.sh"),
+            "and uninstalling must bring the link back, not a copy"
+        );
+
+        std::fs::remove_dir_all(&site.hooks_dir).ok();
+    }
+
+    #[test]
+    fn uninstalling_after_an_upgrade_restores_the_original() {
+        let site = temp_site("upgrade");
+        let target = site.hook_path("post-commit");
+        let original = "#!/bin/sh\necho mine\n";
+        std::fs::write(&target, original).expect("seed");
+        install(&site, "post-commit", &helper()).expect("install");
+
+        let moved = PathBuf::from("/opt/elsewhere/devch-helper");
+        let outcome = install(&site, "post-commit", &moved).expect("upgrade");
+        assert_eq!(outcome, InstallOutcome::Upgraded);
+
+        let outcome = uninstall(&site, "post-commit").expect("uninstall");
+        assert!(
+            matches!(outcome, UninstallOutcome::Restored { .. }),
+            "nobody edited the script, so it must go: {outcome:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), original);
+
+        std::fs::remove_dir_all(&site.hooks_dir).ok();
+    }
+
+    #[test]
+    fn a_hook_that_is_not_utf8_can_still_be_chained() {
+        // A comment saved in GBK is ordinary on a Chinese Windows.
+        let site = temp_site("gbk");
+        let target = site.hook_path("post-commit");
+        let original = b"#!/bin/sh\n# \xcc\xe1\xbd\xbb\necho hi\n";
+        std::fs::write(&target, original).expect("seed");
+
+        let outcome = install(&site, "post-commit", &helper()).expect("install");
+        let InstallOutcome::InstalledChained { backup } = outcome else {
+            panic!("expected a chained install, got {outcome:?}");
+        };
+        assert_eq!(std::fs::read(&backup).expect("backup"), original);
 
         std::fs::remove_dir_all(&site.hooks_dir).ok();
     }
@@ -514,30 +704,6 @@ mod tests {
         assert!(target.exists());
 
         std::fs::remove_dir_all(&site.hooks_dir).ok();
-    }
-
-    #[test]
-    fn a_configured_hooks_path_is_honoured_and_flagged_as_shared() {
-        // Spec 9.3: installing into .git/hooks when core.hooksPath points elsewhere
-        // means the hook silently never runs.
-        let git_dir = PathBuf::from("/repo/.git");
-        let site = HookSite::resolve(&git_dir, Some("../shared-hooks"));
-        assert!(site.hooks_dir.ends_with("shared-hooks"));
-        assert!(
-            site.shared,
-            "a configured path is usually shared and must be flagged"
-        );
-
-        let default_site = HookSite::resolve(&git_dir, None);
-        assert!(default_site.hooks_dir.ends_with("hooks"));
-        assert!(!default_site.shared);
-    }
-
-    #[test]
-    fn an_absolute_hooks_path_is_used_as_is() {
-        let git_dir = PathBuf::from("/repo/.git");
-        let site = HookSite::resolve(&git_dir, Some("/shared/hooks"));
-        assert_eq!(site.hooks_dir, PathBuf::from("/shared/hooks"));
     }
 
     #[test]

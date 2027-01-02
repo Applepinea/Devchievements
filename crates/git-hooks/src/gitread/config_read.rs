@@ -53,15 +53,22 @@ pub fn read_user_emails(repo_dir: &Path) -> Vec<ConfigValue> {
     found
 }
 
+/// A `git` process that never prompts and, on Windows, never flashes a console.
+pub fn git_command() -> Command {
+    let mut command = Command::new("git");
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Run a git config query and return a non-empty trimmed value.
 fn git_config(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        // Never prompt: this runs during startup and must not block.
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()?;
+    let output = git_command().args(args).current_dir(dir).output().ok()?;
 
     if !output.status.success() {
         // 'git config --get' exits 1 when the key is absent. That is expected.

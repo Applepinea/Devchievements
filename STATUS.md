@@ -208,7 +208,7 @@ T10 的验收要求是「随机抽 10 个 Tested 项，命令都能复现」。2
 | # | 任务 | 状态 | 证据 |
 | --- | --- | --- | --- |
 | 2a.1 | Rust Helper（post-commit / post-rewrite / post-merge） | `Tested` | 真实 `git commit` 触发，端到端通过 |
-| 2a.2 | Hook 安装 / 备份 / 链式 / 卸载 | `Tested` | 12 个测试；**shell 链式未真实验证**（见 §32 文档） |
+| 2a.2 | Hook 安装 / 备份 / 链式 / 卸载 | `Tested` | 单元测试 + 7 个由真实 `git commit` / `--amend` 触发的场景（Linux）：链式、Husky、`core.hooksPath`、worktree、submodule、恢复（[ADR-0029](docs/decisions/0029-hook-installation.md)）。Windows 未实测；“仓库”页的安装与移除界面只通过类型检查和构建 |
 | 2a.3 | IPC 帧协议 | `Tested` | 9 个测试，含超限长度与截断 |
 | 2a.4 | Spool 回退 | `Tested` | 18 个单元测试 + 4 个闭环测试（Linux）。2026-12-27 改为一条记录一个文件：处理期间到达的 300 个提交原来只计入 20 个，现在全部计入；数据库写不进去或还没设邮箱时记录留在队列（ADR-0007 §4） |
 | 2a.5 | 实时 IPC 通道（客户端 + 服务端） | `Platform Unverified` | 已实现并编译；**本机沙箱拒绝命名管道**（os error 5）。回退路径已验证 |

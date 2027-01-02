@@ -303,7 +303,6 @@ export const getRepositories = () => invoke<RepositoryEntry[]>("get_repositories
 export const getAbout = () => invoke<AboutView>("get_about");
 export const backupDatabase = () =>
   invoke<{ path: string; bytes: number }>("backup_database");
-export const restoreDatabase = (path: string) => invoke<void>("restore_database", { path });
 export interface ImportReport {
   scanned: number;
   matched: number;
@@ -323,15 +322,23 @@ export interface OnboardingStatus {
   helperAvailable: boolean;
 }
 
-export interface HookInstallResult {
-  hook: string;
-  outcome: string;
+export type InstallResult =
+  | { status: "installed"; hooks: string[] }
+  | { status: "needsConfirmation"; folder: string };
+
+export interface WatchedRepository {
+  path: string;
+  state: "installed" | "incomplete" | "missing";
 }
 
 export const onboardingStatus = () =>
   invoke<OnboardingStatus>("onboarding_status");
-export const installHooks = (repoPath: string) =>
-  invoke<HookInstallResult[]>("install_hooks", { repoPath });
+export const installHooks = (repoPath: string, allowShared = false) =>
+  invoke<InstallResult>("install_hooks", { repoPath, allowShared });
+export const watchedRepositories = () => invoke<WatchedRepository[]>("watched_repositories");
+/** Returns the hooks left in place because the user edited them. */
+export const uninstallHooks = (repoPath: string) =>
+  invoke<string[]>("uninstall_hooks", { repoPath });
 /** Clears the setup flag so the wizard runs again; settings and data are untouched. */
 export const resetOnboarding = () => invoke<void>("reset_onboarding");
 export const completeOnboarding = () => invoke<void>("complete_onboarding");

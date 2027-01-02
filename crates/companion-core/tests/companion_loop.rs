@@ -1263,3 +1263,68 @@ async fn the_extension_snapshot_lists_achievements_and_omits_repositories() {
     );
     fx.cleanup();
 }
+
+#[tokio::test]
+async fn cleared_statistics_leave_nothing_behind_and_counting_starts_over() {
+    let fx = Fixture::new("clear").await;
+    let companion = fx.companion();
+    push_record(&fx.spool, "e-1", &"a1".repeat(20), now_ms(), 1);
+    companion.drain_once(&identity()).await.expect("drain");
+
+    devchievements_storage::backup::clear(&fx.pool)
+        .await
+        .expect("clear");
+    for file in ["companion.db", "companion.db-wal"] {
+        let bytes = std::fs::read(fx.root.join(file)).unwrap_or_default();
+        assert!(
+            !bytes.windows(40).any(|w| w == "a1".repeat(20).as_bytes()),
+            "{file} still holds the commit"
+        );
+    }
+
+    push_record(&fx.spool, "e-2", &"b2".repeat(20), now_ms(), 1);
+    companion.drain_once(&identity()).await.expect("drain");
+    let stats = devchievements_storage::read_models::statistics(&fx.pool)
+        .await
+        .expect("statistics");
+    assert_eq!(stats.commits, 1);
+    let unlocks: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM unlocked_achievements")
+        .fetch_one(&fx.pool)
+        .await
+        .expect("unlocks");
+    assert!(unlocks.0 > 0, "the first commit unlocks again");
+    fx.cleanup();
+}
+
+#[tokio::test]
+async fn a_restored_backup_is_not_mixed_with_the_newer_log() {
+    let fx = Fixture::new("restore").await;
+    let companion = fx.companion();
+    push_record(&fx.spool, "e-1", &"a1".repeat(20), now_ms(), 1);
+    companion.drain_once(&identity()).await.expect("drain");
+    let saved = fx.root.join("saved.db");
+    devchievements_storage::backup::backup(&fx.pool, &saved)
+        .await
+        .expect("backup");
+
+    // A crashed app: newer commits are still only in the log file.
+    push_record(&fx.spool, "e-2", &"b2".repeat(20), now_ms(), 1);
+    companion.drain_once(&identity()).await.expect("drain");
+    let crashed = fx.root.join("crashed.db");
+    for suffix in ["", "-wal", "-shm"] {
+        std::fs::copy(
+            fx.root.join(format!("companion.db{suffix}")),
+            fx.root.join(format!("crashed.db{suffix}")),
+        )
+        .expect("copy");
+    }
+
+    devchievements_storage::backup::restore(&saved, &crashed).expect("restore");
+    let pool = devchievements_storage::open(&crashed).await.expect("open");
+    let commits: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM events")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(commits.0, 1);
+    fx.cleanup();
+}

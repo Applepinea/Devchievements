@@ -12,11 +12,18 @@
 //! run while the app is closed. It refuses any file that does not look like a SQLite
 //! database, because overwriting user data with the wrong file is unrecoverable.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sqlx::SqlitePool;
 
 use crate::StorageResult;
+
+/// `path` with `suffix` after its full name, the way SQLite names its side files.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
 
 /// What a backup produced.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -33,17 +40,23 @@ pub async fn backup(pool: &SqlitePool, destination: &Path) -> StorageResult<Back
         std::fs::create_dir_all(parent)
             .map_err(|e| crate::StorageError::DirectoryUnavailable(e.to_string()))?;
     }
-    // VACUUM INTO refuses to overwrite, and silently replacing an older backup would
-    // destroy it, so an existing file is removed deliberately rather than by accident.
-    if destination.exists() {
-        std::fs::remove_file(destination)
+    // VACUUM INTO refuses to overwrite. An older backup of the same name is replaced
+    // only once the new one is complete.
+    let staging = beside(destination, ".tmp");
+    if staging.exists() {
+        std::fs::remove_file(&staging)
             .map_err(|e| crate::StorageError::DirectoryUnavailable(e.to_string()))?;
     }
-
-    let dest = destination.to_string_lossy().replace('\'', "''");
-    sqlx::query(&format!("VACUUM INTO '{dest}'"))
+    let written = sqlx::query("VACUUM INTO ?")
+        .bind(staging.to_string_lossy().to_string())
         .execute(pool)
-        .await?;
+        .await;
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error.into());
+    }
+    std::fs::rename(&staging, destination)
+        .map_err(|e| crate::StorageError::DirectoryUnavailable(e.to_string()))?;
 
     let bytes = std::fs::metadata(destination)
         .map(|m| m.len() as i64)
@@ -100,6 +113,55 @@ pub fn restore(source: &Path, target: &Path) -> Result<(), RestoreError> {
     // database in place.
     let staging = target.with_extension("restore-tmp");
     std::fs::copy(source, &staging).map_err(|e| RestoreError::Io(e.to_string()))?;
+    // The side files belong to the database being replaced: SQLite would replay that
+    // log into the restored one. On Windows this fails while the app is running, which
+    // is the moment a restore must not happen anyway.
+    for suffix in ["-wal", "-shm"] {
+        match std::fs::remove_file(beside(target, suffix)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let _ = std::fs::remove_file(&staging);
+                return Err(RestoreError::Io(format!("close Devchievements first: {e}")));
+            }
+        }
+    }
     std::fs::rename(&staging, target).map_err(|e| RestoreError::Io(e.to_string()))?;
+    Ok(())
+}
+
+/// Delete all recorded activity, keeping the schema.
+///
+/// Rows rather than files: the app has the database open, and Windows does not delete
+/// an open file.
+pub async fn clear(pool: &SqlitePool) -> StorageResult<()> {
+    let mut tx = pool.begin().await?;
+    let tables: Vec<(String,)> = sqlx::query_as(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_meta'",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    // Otherwise the order of the tables would have to follow their references.
+    sqlx::query("PRAGMA defer_foreign_keys = ON")
+        .execute(&mut *tx)
+        .await?;
+    for (table,) in tables {
+        sqlx::query(&format!("DELETE FROM \"{table}\""))
+            .execute(&mut *tx)
+            .await?;
+    }
+    // The rest of this table describes the schema, not the user.
+    sqlx::query("DELETE FROM schema_meta WHERE key <> 'schema_version'")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    // Deleted rows stay readable in the file until it is rewritten, and in the log
+    // until it is emptied.
+    sqlx::query("VACUUM").execute(pool).await?;
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(pool)
+        .await?;
     Ok(())
 }
