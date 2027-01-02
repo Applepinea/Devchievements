@@ -158,106 +158,6 @@ pub enum Delivery {
     Unreachable,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_frame_round_trips() {
-        let frame = Frame::new("{\"event_id\":\"e1\"}").expect("frame");
-        let encoded = frame.encode();
-        let (decoded, consumed) = Frame::decode(&encoded).expect("decode");
-        assert_eq!(decoded, frame);
-        assert_eq!(consumed, encoded.len());
-    }
-
-    #[test]
-    fn two_frames_in_one_buffer_are_read_sequentially() {
-        let a = Frame::new("{\"n\":1}").expect("a").encode();
-        let b = Frame::new("{\"n\":2}").expect("b").encode();
-        let mut buffer = a.clone();
-        buffer.extend_from_slice(&b);
-
-        let (first, used) = Frame::decode(&buffer).expect("first");
-        assert_eq!(first.payload, "{\"n\":1}");
-        let (second, _) = Frame::decode(&buffer[used..]).expect("second");
-        assert_eq!(second.payload, "{\"n\":2}");
-    }
-
-    #[test]
-    fn an_oversized_declared_length_is_rejected_before_allocating() {
-        // A corrupt or hostile header must not cause a huge allocation (spec 10.2).
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(u32::MAX).to_le_bytes());
-        bytes.extend_from_slice(b"payload");
-        assert!(matches!(
-            Frame::decode(&bytes),
-            Err(FrameError::ExceedsLimit(_))
-        ));
-    }
-
-    #[test]
-    fn a_truncated_frame_reports_the_deficit() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&10u32.to_le_bytes());
-        bytes.extend_from_slice(b"short");
-        match Frame::decode(&bytes) {
-            Err(FrameError::Truncated {
-                declared,
-                available,
-            }) => {
-                assert_eq!(declared, 10);
-                assert_eq!(available, 5);
-            }
-            other => panic!("expected Truncated, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn an_incomplete_header_is_truncated_not_a_panic() {
-        assert!(matches!(
-            Frame::decode(&[1, 2]),
-            Err(FrameError::Truncated { .. })
-        ));
-    }
-
-    #[test]
-    fn invalid_utf8_in_the_payload_is_reported() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&2u32.to_le_bytes());
-        bytes.extend_from_slice(&[0xff, 0xfe]);
-        assert_eq!(Frame::decode(&bytes), Err(FrameError::NotUtf8));
-    }
-
-    #[test]
-    fn an_oversized_outgoing_payload_is_refused() {
-        let big = "x".repeat(MAX_FRAME_BYTES + 1);
-        assert!(matches!(Frame::new(big), Err(FrameError::TooLarge(_))));
-    }
-
-    #[test]
-    fn the_pipe_name_is_namespaced_per_user() {
-        // Two users on one machine must not share a pipe.
-        let a = pipe_name_for("user-a");
-        let b = pipe_name_for("user-b");
-        assert_ne!(a, b);
-        assert!(a.contains("devchievements-"));
-    }
-
-    #[test]
-    fn the_timeouts_fit_inside_the_hook_budget() {
-        // Connect + ack must stay a small fraction of the 200 ms hard timeout, otherwise
-        // the IPC path itself becomes the reason a commit feels slow.
-        //
-        // Compared through bindings so this stays a real runtime check rather than a
-        // constant assertion the compiler folds away.
-        let connect: u64 = CONNECT_TIMEOUT_MS;
-        let ack: u64 = ACK_TIMEOUT_MS;
-        assert!(connect + ack < 200, "ipc path must fit in the hook budget");
-        assert!(connect <= 50, "connecting must not dominate the budget");
-    }
-}
-
 // --------------------------------------------------------------- live transport
 
 // # The live channel
@@ -503,5 +403,105 @@ impl Server {
             Self::acknowledge(&mut stream)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_round_trips() {
+        let frame = Frame::new("{\"event_id\":\"e1\"}").expect("frame");
+        let encoded = frame.encode();
+        let (decoded, consumed) = Frame::decode(&encoded).expect("decode");
+        assert_eq!(decoded, frame);
+        assert_eq!(consumed, encoded.len());
+    }
+
+    #[test]
+    fn two_frames_in_one_buffer_are_read_sequentially() {
+        let a = Frame::new("{\"n\":1}").expect("a").encode();
+        let b = Frame::new("{\"n\":2}").expect("b").encode();
+        let mut buffer = a.clone();
+        buffer.extend_from_slice(&b);
+
+        let (first, used) = Frame::decode(&buffer).expect("first");
+        assert_eq!(first.payload, "{\"n\":1}");
+        let (second, _) = Frame::decode(&buffer[used..]).expect("second");
+        assert_eq!(second.payload, "{\"n\":2}");
+    }
+
+    #[test]
+    fn an_oversized_declared_length_is_rejected_before_allocating() {
+        // A corrupt or hostile header must not cause a huge allocation (spec 10.2).
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(u32::MAX).to_le_bytes());
+        bytes.extend_from_slice(b"payload");
+        assert!(matches!(
+            Frame::decode(&bytes),
+            Err(FrameError::ExceedsLimit(_))
+        ));
+    }
+
+    #[test]
+    fn a_truncated_frame_reports_the_deficit() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&10u32.to_le_bytes());
+        bytes.extend_from_slice(b"short");
+        match Frame::decode(&bytes) {
+            Err(FrameError::Truncated {
+                declared,
+                available,
+            }) => {
+                assert_eq!(declared, 10);
+                assert_eq!(available, 5);
+            }
+            other => panic!("expected Truncated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_incomplete_header_is_truncated_not_a_panic() {
+        assert!(matches!(
+            Frame::decode(&[1, 2]),
+            Err(FrameError::Truncated { .. })
+        ));
+    }
+
+    #[test]
+    fn invalid_utf8_in_the_payload_is_reported() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        assert_eq!(Frame::decode(&bytes), Err(FrameError::NotUtf8));
+    }
+
+    #[test]
+    fn an_oversized_outgoing_payload_is_refused() {
+        let big = "x".repeat(MAX_FRAME_BYTES + 1);
+        assert!(matches!(Frame::new(big), Err(FrameError::TooLarge(_))));
+    }
+
+    #[test]
+    fn the_pipe_name_is_namespaced_per_user() {
+        // Two users on one machine must not share a pipe.
+        let a = pipe_name_for("user-a");
+        let b = pipe_name_for("user-b");
+        assert_ne!(a, b);
+        assert!(a.contains("devchievements-"));
+    }
+
+    #[test]
+    fn the_timeouts_fit_inside_the_hook_budget() {
+        // Connect + ack must stay a small fraction of the 200 ms hard timeout, otherwise
+        // the IPC path itself becomes the reason a commit feels slow.
+        //
+        // Compared through bindings so this stays a real runtime check rather than a
+        // constant assertion the compiler folds away.
+        let connect: u64 = CONNECT_TIMEOUT_MS;
+        let ack: u64 = ACK_TIMEOUT_MS;
+        assert!(connect + ack < 200, "ipc path must fit in the hook budget");
+        assert!(connect <= 50, "connecting must not dominate the budget");
     }
 }
